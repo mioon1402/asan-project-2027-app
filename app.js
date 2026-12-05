@@ -4,7 +4,7 @@
    ========================================================================== */
 
 // ★ Apps Script v5.2 웹앱 배포 후 발급된 /exec URL을 여기에 넣거나 앱 우측 상단 ⚙️에서 저장하세요.
-const DEFAULT_API_URL = '';
+const DEFAULT_API_URL = 'https://script.google.com/macros/s/AKfycbzVBQkycrW-4yVxl9Wc9njJhugpNPBs0x3__h3_SpXlZce9wNXQ8B-i3RhaTziqCDnfXQ/exec';
 
 const STORAGE_KEYS = {
   PIN: 'pm2027_pwa_pin_v52',
