@@ -18,7 +18,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css?v=5.2.2">
+  <link rel="stylesheet" href="./styles.css?v=5.3.0">
 </head>
 <body>
 
@@ -47,7 +47,7 @@
       <button type="button" class="icon-btn" id="btnSettings" title="서버 주소 및 PIN 설정" onclick="openSettingsModal()">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       </button>
-      <a class="icon-btn" id="btnOpenSheet" href="https://docs.google.com/spreadsheets/d/1KApjYuyrrChDaLMnPQgWrqThttYwl1vNC6-cVvh7BPw/edit" target="_blank" rel="noopener" title="구글 시트 열기">
+      <a class="icon-btn hidden" id="btnOpenSheet" href="#" target="_blank" rel="noopener" title="구글 시트 열기">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
       </a>
     </div>
@@ -58,9 +58,9 @@
     <div class="auth-card">
       <img src="./icons/icon-192.png" alt="2027 PM 로고" class="auth-logo">
       <h2 class="auth-title">🔒 사내 접속코드 입력</h2>
-      <p id="authSubMsg" class="auth-sub">최초 1회만 입력하면 이 기기에 자동 저장됩니다. (초기 PIN: 2027)</p>
+      <p id="authSubMsg" class="auth-sub">구글 시트 [앱_보안설정] B5에 등록된 접속 암호(PIN)를 입력하세요. (기기에 1회 저장)</p>
 
-      <input type="password" id="pinInputField" class="input auth-pin-input" inputmode="numeric" maxlength="12" placeholder="접속 PIN 입력"
+      <input type="password" id="pinInputField" class="input auth-pin-input" maxlength="32" autocomplete="current-password" placeholder="접속 암호(영문+숫자 또는 PIN) 입력"
         onkeydown="if(event.key==='Enter')submitPinAuth()">
 
       <div class="numpad" aria-label="숫자 키패드">
@@ -88,17 +88,16 @@
   <main class="main">
     <!-- Connection Diagnostic Card (shown when API URL missing or CORS/Auth deploy error) -->
     <div id="connErrorCard" class="card conn-err-card hidden">
-      <h2 class="sec-title" style="color:var(--danger);margin-bottom:8px;">⚠️ 백엔드(Apps Script v5.2) 연결 확인이 필요합니다</h2>
+      <h2 class="sec-title" style="color:var(--danger);margin-bottom:8px;">⚠️ 백엔드(Apps Script v5.3) 연결 확인이 필요합니다</h2>
       <p id="connErrorMsg" style="font-size:13px;color:var(--text-sub);margin:0 0 10px;line-height:1.55;">
         아직 Apps Script JSON API 주소가 등록되지 않았거나, 웹앱 배포 권한이 「모든 사용자」로 설정되지 않았습니다.
       </p>
       <div class="conn-guide-box">
         <strong>✅ 30초 연결 방법 (구글 시트 PC 화면):</strong><br>
-        1. 시트 상단 <strong>[확장 프로그램 ▸ Apps Script]</strong>에 최신 <strong>Code.gs v5.2</strong> 저장<br>
-        2. 우측 상단 <strong>[배포 ▸ 새 배포(또는 배포 관리 ▸ 수정)]</strong> → 유형: <strong>웹 앱</strong><br>
-        3. <strong>다음 사용자로 실행: 나</strong> / <strong>액세스 권한: 반드시 「모든 사용자」</strong> 선택 후 배포<br>
-        4. 발급된 <code>https://script.google.com/macros/s/.../exec</code> 주소를 아래 설정에 붙여넣기<br>
-        <span style="color:var(--text-muted);font-size:11.5px;">(※ 데이터 보안은 사내 PIN 코드로 보호되므로 외부에서 무단 접근할 수 없습니다.)</span>
+        1. 시트 상단 <strong>[확장 프로그램 ▸ Apps Script]</strong>에 최신 <strong>Code.gs v5.3</strong> 저장<br>
+        2. 우측 상단 <strong>[배포 ▸ 새 배포]</strong> → 유형: <strong>웹 앱</strong> · <strong>다음 사용자로 실행: 나</strong> · <strong>액세스 권한: 「모든 사용자」</strong><br>
+        3. 발급된 <code>https://script.google.com/macros/s/.../exec</code> 주소를 시트 <strong>[앱_보안설정] B4</strong>에 붙여넣고, <strong>B6 원클릭 링크</strong>로 접속하거나 아래 설정에 입력<br>
+        <span style="color:var(--text-muted);font-size:11.5px;">(※ 데이터 보안은 시트 [앱_보안설정] B5 접속 암호와 연속 실패 자동 잠금으로 보호됩니다.)</span>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <button type="button" class="btn btn-primary" onclick="openSettingsModal()">⚙️ API 주소 · PIN 설정</button>
@@ -166,11 +165,11 @@
         <div class="form-group">
           <label class="form-label" for="cfgApiUrl">Apps Script JSON API 주소 (/exec)</label>
           <input type="url" class="input" id="cfgApiUrl" placeholder="https://script.google.com/macros/s/.../exec">
-          <div class="sec-sub" style="margin-top:4px;">Code.gs v5.2 웹앱 배포 후 발급된 <code>/exec</code> 주소를 입력하세요.</div>
+          <div class="sec-sub" style="margin-top:4px;">Code.gs v5.3 웹앱 배포 후 발급된 <code>/exec</code> 주소를 입력하세요.</div>
         </div>
         <div class="form-group">
-          <label class="form-label" for="cfgPin">사내 접속 PIN</label>
-          <input type="password" class="input" id="cfgPin" inputmode="numeric" placeholder="접속 PIN (초기값: 2027)">
+          <label class="form-label" for="cfgPin">사내 접속 암호 (PIN)</label>
+          <input type="password" class="input" id="cfgPin" maxlength="32" autocomplete="current-password" placeholder="시트 [앱_보안설정] B5의 접속 암호(PIN)">
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
           <button type="button" class="btn btn-sm btn-soft" onclick="copyShareSetupLink()">🔗 스마트폰 원클릭 설정 링크 복사</button>
@@ -191,6 +190,6 @@
   <!-- Toast -->
   <div class="toast hidden" id="toastEl" role="status" aria-live="polite"></div>
 
-  <script src="./app.js?v=5.2.2"></script>
+  <script src="./app.js?v=5.3.0"></script>
 </body>
 </html>

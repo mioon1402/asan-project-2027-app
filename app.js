@@ -1,10 +1,10 @@
 /* ==========================================================================
    2027 Project Management Mobile PWA — Client Logic (app.js)
-   Standalone GitHub Pages PWA + CORS-Safe Google Apps Script JSON API (v5.2)
+   Standalone GitHub Pages PWA + CORS-Safe Google Apps Script JSON API (v5.3)
    ========================================================================== */
 
-// ★ Apps Script v5.2 웹앱 배포 후 발급된 /exec URL을 여기에 넣거나 앱 우측 상단 ⚙️에서 저장하세요.
-const DEFAULT_API_URL = 'https://script.google.com/macros/s/AKfycbzVBQkycrW-4yVxl9Wc9njJhugpNPBs0x3__h3_SpXlZce9wNXQ8B-i3RhaTziqCDnfXQ/exec';
+// ★ 보안상 공개 저장소에는 /exec 주소를 저장하지 않습니다. 구글 시트 [앱_보안설정] B6 원클릭 링크 또는 우측 상단 ⚙️ 설정을 사용하세요.
+const DEFAULT_API_URL = '';
 
 const STORAGE_KEYS = {
   PIN: 'pm2027_pwa_pin_v52',
@@ -110,13 +110,13 @@ async function apiCall(action, payload) {
   const apiUrl = getApiUrl();
   if (!apiUrl) {
     setSyncStatus('서버 미설정', 'warn');
-    showConnError('Apps Script v5.2 웹앱 배포 주소(/exec)를 먼저 등록해 주세요.');
+    showConnError('Apps Script v5.3 웹앱 배포 주소(/exec)를 먼저 등록해 주세요. (구글 시트 [앱_보안설정] B6 원클릭 링크 사용)');
     throw new Error('API_URL_MISSING');
   }
 
   const pin = getPin();
   if (!pin) {
-    promptPinAuth('사내 접속 PIN을 입력해 주세요. (초기값: 2027)');
+    promptPinAuth('구글 시트 [앱_보안설정] B5에 등록된 접속 암호(PIN)를 입력해 주세요.');
     throw new Error('AUTH_REQUIRED');
   }
 
@@ -144,14 +144,18 @@ async function apiCall(action, payload) {
     json = JSON.parse(text);
   } catch (parseErr) {
     setSyncStatus('응답 오류', 'warn');
-    showConnError('서버가 JSON 대신 HTML(구글 로그인 화면 등)을 반환했습니다. Code.gs v5.2가 「모든 사용자」 권한으로 새 버전 배포되었는지 확인해 주세요.');
-    throw new Error('JSON 파싱 실패 (Apps Script v5.2 새 버전 배포 확인 필요)');
+    showConnError('서버가 JSON 대신 HTML(구글 로그인 화면 등)을 반환했습니다. Code.gs v5.3이 「모든 사용자」 권한으로 새 버전 배포되었는지 확인해 주세요.');
+    throw new Error('JSON 파싱 실패 (Apps Script v5.3 새 버전 배포 확인 필요)');
   }
 
   if (!json.ok) {
     if (json.authError) {
       localStorage.removeItem(STORAGE_KEYS.PIN);
-      promptPinAuth(json.error || '접속 PIN이 일치하지 않습니다.');
+      localStorage.removeItem(STORAGE_KEYS.CACHE);
+      STATE.data = null;
+      const sheetLink = document.getElementById('btnOpenSheet');
+      if (sheetLink) { sheetLink.href = '#'; sheetLink.classList.add('hidden'); }
+      promptPinAuth(json.error || '접속 암호(PIN)가 일치하지 않습니다.');
     }
     throw new Error(json.error || '서버 요청 처리 중 오류가 발생했습니다.');
   }
@@ -171,7 +175,7 @@ function promptPinAuth(msg) {
 
 function tapPinDigit(d) {
   const inp = document.getElementById('pinInputField');
-  if (inp && inp.value.length < 12) inp.value += d;
+  if (inp && inp.value.length < 32) inp.value += d;
 }
 
 function clearPinDigits() {
@@ -312,7 +316,7 @@ function applyLoadedData(data) {
   }
   if (data.sheetUrl) {
     const link = document.getElementById('btnOpenSheet');
-    if (link) link.href = data.sheetUrl;
+    if (link) { link.href = data.sheetUrl; link.classList.remove('hidden'); }
   }
   updateHeaderBadges();
   render();
@@ -1599,10 +1603,12 @@ async function runPushWbs() {
    10. Instant Boot (Show cached snapshot immediately, then sync live API)
    ========================================================================== */
 (function boot() {
-  const cached = loadBootCache();
-  if (cached && cached.projects) {
-    applyLoadedData(cached);
-    setSyncStatus('캐시 표시중', '');
+  if (getApiUrl() && getPin()) {
+    const cached = loadBootCache();
+    if (cached && cached.projects) {
+      applyLoadedData(cached);
+      setSyncStatus('캐시 표시중', '');
+    }
   }
   loadData(false);
 })();
