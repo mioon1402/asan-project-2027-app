@@ -35,7 +35,7 @@ const STORAGE_KEYS = {
 // PWA Service Worker 등록
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', function () {
-    navigator.serviceWorker.register('./sw.js').catch(function () {});
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(function () {});
   });
 }
 

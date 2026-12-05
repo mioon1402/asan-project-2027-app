@@ -1,9 +1,9 @@
-const CACHE_NAME = 'pm2027-pwa-v5.2.1';
+const CACHE_NAME = 'pm2027-pwa-v5.2.2';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './styles.css',
-  './app.js',
+  './styles.css?v=5.2.2',
+  './app.js?v=5.2.2',
   './manifest.json',
   './favicon.png',
   './icons/icon-192.png',
@@ -13,7 +13,7 @@ const SHELL_ASSETS = [
 
 self.addEventListener('install', event => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then(cache => cache.addAll(SHELL_ASSETS))
+    caches.open(CACHE_NAME).then(cache => cache.addAll(SHELL_ASSETS.map(u => new Request(u, { cache: 'no-cache' }))))
   );
   self.skipWaiting();
 });
@@ -35,7 +35,7 @@ self.addEventListener('fetch', event => {
 
   // Network-first for HTML/JS/CSS so GitHub Pages updates land immediately, fallback to cache offline
   event.respondWith(
-    fetch(req)
+    fetch(req.url, { cache: 'no-cache', credentials: 'same-origin' })
       .then(res => {
         if (res && res.status === 200) {
           const copy = res.clone();
