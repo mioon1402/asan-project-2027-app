@@ -1,0 +1,32 @@
+{
+  "name": "2027 프로젝트 관리 시스템",
+  "short_name": "2027 PM",
+  "description": "프로젝트 마스터, 세부작업 WBS, 간트 일정 겹침 분석, 진행로그·현장사진 보고서 및 잡무·구매기록 통합 관리 모바일 PWA",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#F3F5F9",
+  "theme_color": "#0F172A",
+  "lang": "ko",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
