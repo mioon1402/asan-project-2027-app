@@ -18,14 +18,14 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css?v=5.3.0">
+  <link rel="stylesheet" href="./styles.css?v=5.4.0">
 </head>
 <body>
 
   <!-- Top Navigation Header -->
   <header class="topbar">
     <div class="brand">
-      <img src="./icons/icon-192.png" alt="2027 PM 로고" class="brand-logo">
+      <img src="./icons/icon-192.png" alt="2027 PM 로고" class="brand-logo" onerror="this.style.display='none'">
       <div style="min-width:0;">
         <div class="brand-title">2027 프로젝트 관리</div>
         <span class="brand-sub tabular" id="topSub">동기화 대기중...</span>
@@ -34,7 +34,8 @@
 
     <nav class="desktop-nav" id="desktopNav">
       <button type="button" data-tab="home" class="active">홈</button>
-      <button type="button" data-tab="gantt">간트·일정</button>
+      <button type="button" data-tab="calendar">캘린더</button>
+      <button type="button" data-tab="gantt">간트</button>
       <button type="button" data-tab="work">작업·로그</button>
       <button type="button" data-tab="misc">잡무·구매</button>
     </nav>
@@ -56,7 +57,7 @@
   <!-- 1-Time Factory PIN Lock Overlay -->
   <div id="authOverlay" class="auth-overlay hidden">
     <div class="auth-card">
-      <img src="./icons/icon-192.png" alt="2027 PM 로고" class="auth-logo">
+      <img src="./icons/icon-192.png" alt="2027 PM 로고" class="auth-logo" onerror="this.style.display='none'">
       <h2 class="auth-title">🔒 사내 접속코드 입력</h2>
       <p id="authSubMsg" class="auth-sub">구글 시트 [앱_보안설정] B5에 등록된 접속 암호(PIN)를 입력하세요. (기기에 1회 저장)</p>
 
@@ -88,13 +89,13 @@
   <main class="main">
     <!-- Connection Diagnostic Card (shown when API URL missing or CORS/Auth deploy error) -->
     <div id="connErrorCard" class="card conn-err-card hidden">
-      <h2 class="sec-title" style="color:var(--danger);margin-bottom:8px;">⚠️ 백엔드(Apps Script v5.3) 연결 확인이 필요합니다</h2>
+      <h2 class="sec-title" style="color:var(--danger);margin-bottom:8px;">⚠️ 백엔드(Apps Script v5.4) 연결 확인이 필요합니다</h2>
       <p id="connErrorMsg" style="font-size:13px;color:var(--text-sub);margin:0 0 10px;line-height:1.55;">
         아직 Apps Script JSON API 주소가 등록되지 않았거나, 웹앱 배포 권한이 「모든 사용자」로 설정되지 않았습니다.
       </p>
       <div class="conn-guide-box">
         <strong>✅ 30초 연결 방법 (구글 시트 PC 화면):</strong><br>
-        1. 시트 상단 <strong>[확장 프로그램 ▸ Apps Script]</strong>에 최신 <strong>Code.gs v5.3</strong> 저장<br>
+        1. 시트 상단 <strong>[확장 프로그램 ▸ Apps Script]</strong>에 최신 <strong>Code.gs v5.4</strong> 저장<br>
         2. 우측 상단 <strong>[배포 ▸ 새 배포]</strong> → 유형: <strong>웹 앱</strong> · <strong>다음 사용자로 실행: 나</strong> · <strong>액세스 권한: 「모든 사용자」</strong><br>
         3. 발급된 <code>https://script.google.com/macros/s/.../exec</code> 주소를 시트 <strong>[앱_보안설정] B4</strong>에 붙여넣고, <strong>B6 원클릭 링크</strong>로 접속하거나 아래 설정에 입력<br>
         <span style="color:var(--text-muted);font-size:11.5px;">(※ 데이터 보안은 시트 [앱_보안설정] B5 접속 암호와 연속 실패 자동 잠금으로 보호됩니다.)</span>
@@ -132,12 +133,18 @@
       </span>
       <span>홈</span>
     </button>
+    <button type="button" data-tab="calendar">
+      <span class="nav-icon-wrap">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+      </span>
+      <span>캘린더</span>
+    </button>
     <button type="button" data-tab="gantt">
       <span class="nav-icon-wrap">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="16" y2="6"/><line x1="8" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="14" y2="18"/></svg>
         <span class="nav-badge hidden" id="badgeOverlap"></span>
       </span>
-      <span>간트·일정</span>
+      <span>간트</span>
     </button>
     <button type="button" data-tab="work">
       <span class="nav-icon-wrap">
@@ -165,7 +172,7 @@
         <div class="form-group">
           <label class="form-label" for="cfgApiUrl">Apps Script JSON API 주소 (/exec)</label>
           <input type="url" class="input" id="cfgApiUrl" placeholder="https://script.google.com/macros/s/.../exec">
-          <div class="sec-sub" style="margin-top:4px;">Code.gs v5.3 웹앱 배포 후 발급된 <code>/exec</code> 주소를 입력하세요.</div>
+          <div class="sec-sub" style="margin-top:4px;">Code.gs v5.4 웹앱 배포 후 발급된 <code>/exec</code> 주소를 입력하세요.</div>
         </div>
         <div class="form-group">
           <label class="form-label" for="cfgPin">사내 접속 암호 (PIN)</label>
@@ -187,9 +194,11 @@
   <div id="modalRoot"></div>
   <!-- Lightbox Root -->
   <div id="lightboxRoot"></div>
+  <!-- Floating Drag Ghost Root -->
+  <div id="calDragGhost" class="cal-drag-ghost hidden"></div>
   <!-- Toast -->
   <div class="toast hidden" id="toastEl" role="status" aria-live="polite"></div>
 
-  <script src="./app.js?v=5.3.0"></script>
+  <script src="./app.js?v=5.4.0"></script>
 </body>
 </html>
