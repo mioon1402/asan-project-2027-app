@@ -1,6 +1,7 @@
 /* ==========================================================================
-   2027 Project Management Mobile PWA — Client Logic (app.js v5.4)
-   Standalone GitHub Pages PWA + Google Sheets Modal + CORS-Safe JSON API (v5.4)
+   2027 Project Management Mobile PWA — Client Logic (app.js v5.5)
+   Standalone GitHub Pages PWA + Google Sheets Modal + Fast JSON API (v5.5)
+   - Instant 0ms Optimistic UI + Ordered/Batched Background Sync Queue (SYNC_ENGINE)
    - Unified Drag & Drop Calendar (세부작업_WBS + 잡무_및_구매기록 + 구글캘린더_일정)
    - Month / Week / Day (10-Minute Precision Drag & Resize Time-Blocking)
    ========================================================================== */
@@ -11,7 +12,8 @@ const DEFAULT_API_URL = '';
 const STORAGE_KEYS = {
   PIN: 'pm2027_pwa_pin_v52',
   API: 'pm2027_pwa_api_v52',
-  CACHE: 'pm2027_pwa_cache_v52'
+  CACHE: 'pm2027_pwa_cache_v52',
+  QUEUE: 'pm2027_pwa_queue_v55'
 };
 
 function isAppsScriptModalEnv() {
@@ -150,7 +152,7 @@ async function apiCall(action, payload) {
   const apiUrl = getApiUrl();
   if (!apiUrl) {
     setSyncStatus('서버 미설정', 'warn');
-    showConnError('Apps Script v5.4 웹앱 배포 주소(/exec)를 먼저 등록해 주세요. (구글 시트 [앱_보안설정] B6 원클릭 링크 사용)');
+    showConnError('Apps Script v5.5 웹앱 배포 주소(/exec)를 먼저 등록해 주세요. (구글 시트 [앱_보안설정] B6 원클릭 링크 사용)');
     throw new Error('API_URL_MISSING');
   }
 
@@ -184,7 +186,7 @@ async function apiCall(action, payload) {
     json = JSON.parse(text);
   } catch (parseErr) {
     setSyncStatus('응답 오류', 'warn');
-    showConnError('서버가 JSON 대신 HTML(구글 로그인 화면 등)을 반환했습니다. Code.gs v5.4가 「모든 사용자」 권한으로 새 버전 배포되었는지 확인해 주세요.');
+    showConnError('서버가 JSON 대신 HTML(구글 로그인 화면 등)을 반환했습니다. Code.gs v5.5가 「모든 사용자」 권한으로 새 버전 배포되었는지 확인해 주세요.');
     throw new Error('JSON 파싱 실패 (Apps Script 새 버전 배포 확인 필요)');
   }
 
@@ -469,7 +471,417 @@ function loadBootCache() {
 }
 
 /* ==========================================================================
-   3. Data Load & Navigation
+   3. Instant Optimistic Engine + Ordered/Batched Sync Queue (Zero Dropped Edits)
+   ========================================================================== */
+const SYNC_ENGINE = {
+  queue: [],              // [{ seq, entityKey, action, payload, tempId }]
+  seqCounter: 0,
+  flushing: false,
+  timer: null,
+  inFlightCount: 0,
+  noBatchSupport: false,  // true when backend < v5.5
+  noSchedSupport: false,  // true when backend < v5.4
+  drainWaiters: []
+};
+
+function hasPendingSyncWork() {
+  return SYNC_ENGINE.queue.length > 0 || SYNC_ENGINE.inFlightCount > 0 || SYNC_ENGINE.flushing;
+}
+
+function savePersistedQueue() {
+  try {
+    if (SYNC_ENGINE.queue.length) {
+      localStorage.setItem(STORAGE_KEYS.QUEUE, JSON.stringify(SYNC_ENGINE.queue));
+    } else {
+      localStorage.removeItem(STORAGE_KEYS.QUEUE);
+    }
+  } catch (e) {}
+}
+
+function loadPersistedQueue() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.QUEUE);
+    if (!raw) return;
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr) && arr.length) {
+      SYNC_ENGINE.queue = arr;
+      arr.forEach(function (op) {
+        if (op.seq && op.seq > SYNC_ENGINE.seqCounter) SYNC_ENGINE.seqCounter = op.seq;
+      });
+    }
+  } catch (e) {}
+}
+
+function generateLocalNextId(list, prefix) {
+  let maxNum = 0;
+  (list || []).forEach(function (item) {
+    const s = String((item && item.id) || '').trim();
+    if (s.indexOf(prefix) === 0) {
+      const n = parseInt(s.slice(prefix.length), 10);
+      if (!isNaN(n) && n > maxNum) maxNum = n;
+    }
+  });
+  return prefix + String(maxNum + 1).padStart(3, '0');
+}
+
+function recomputeLocalDerivedState() {
+  const d = STATE.data;
+  if (!d) return;
+  const prjMap = {};
+  (d.projects || []).forEach(function (p) { prjMap[p.id] = p; });
+
+  (d.tasks || []).forEach(function (t) {
+    if (t.projectId && prjMap[t.projectId]) {
+      t.projectName = prjMap[t.projectId].name;
+    }
+    if (t.status === '완료') {
+      t.progress = 100;
+      t.delayStatus = '완료';
+    } else if (t.dueDate && t.dueDate < d.today) {
+      t.delayStatus = '지연';
+    } else {
+      t.delayStatus = '정상';
+    }
+  });
+
+  (d.projects || []).forEach(function (p) {
+    const pTasks = (d.tasks || []).filter(function (t) { return t.projectId === p.id; });
+    p.totalTasks = pTasks.length;
+    p.doneTasks = pTasks.filter(function (t) { return t.status === '완료'; }).length;
+    if (pTasks.length > 0) {
+      const sum = pTasks.reduce(function (acc, t) { return acc + (Number(t.progress) || 0); }, 0);
+      p.progress = Math.round(sum / pTasks.length);
+    }
+    const pLogs = (d.logs || []).filter(function (l) { return l.projectId === p.id && l.date; });
+    if (pLogs.length > 0) {
+      const dates = pLogs.map(function (l) { return l.date; }).sort();
+      p.lastLogDate = dates[dates.length - 1];
+    }
+  });
+
+  const catSet = {};
+  (d.dropdowns && d.dropdowns.miscCategory || []).forEach(function (c) { catSet[c] = true; });
+  (d.miscList || []).forEach(function (m) {
+    if (m.category && !catSet[m.category] && d.dropdowns && d.dropdowns.miscCategory) {
+      catSet[m.category] = true;
+      d.dropdowns.miscCategory.push(m.category);
+    }
+  });
+}
+
+function commitLocalOptimisticRender() {
+  recomputeLocalDerivedState();
+  saveBootCache(STATE.data);
+  updateHeaderBadges();
+  render(true);
+}
+
+function buildSaveTaskPayloadFromState(taskId, isNew) {
+  const t = STATE.data.tasks.find(function (x) { return x.id === taskId; });
+  if (!t) return null;
+  const needV53Tag = SYNC_ENGINE.noSchedSupport && t.startTime;
+  const cleanMemo = stripTimeTag(t.memo || '');
+  return {
+    id: isNew ? '' : t.id,
+    projectId: t.projectId,
+    phase: t.phase,
+    name: t.name,
+    status: t.status,
+    startDate: t.startDate,
+    dueDate: t.dueDate || t.startDate,
+    progress: t.progress,
+    memo: needV53Tag ? (cleanMemo + ' [⏰ ' + t.startTime + '~' + (t.endTime || t.startTime) + ']').trim() : cleanMemo,
+    startTime: t.startTime || '',
+    endTime: t.startTime ? (t.endTime || '') : '',
+    fast: true
+  };
+}
+
+function buildSaveMiscPayloadFromState(miscId, isNew) {
+  const m = STATE.data.miscList.find(function (x) { return x.id === miscId; });
+  if (!m) return null;
+  const needV53Tag = SYNC_ENGINE.noSchedSupport && m.startTime;
+  const cleanContent = stripTimeTag(m.content || '');
+  return {
+    id: isNew ? '' : m.id,
+    date: m.date,
+    category: m.category,
+    status: m.status,
+    owner: m.owner || '',
+    content: needV53Tag ? (cleanContent + ' [⏰ ' + m.startTime + '~' + (m.endTime || m.startTime) + ']').trim() : cleanContent,
+    startTime: m.startTime || '',
+    endTime: m.startTime ? (m.endTime || '') : '',
+    fast: true
+  };
+}
+
+function remapTempIdInClientState(tempId, realId) {
+  if (!tempId || !realId || tempId === realId || !STATE.data) return;
+  const d = STATE.data;
+  (d.projects || []).forEach(function (p) { if (p.id === tempId) p.id = realId; });
+  (d.tasks || []).forEach(function (t) {
+    if (t.id === tempId) t.id = realId;
+    if (t.projectId === tempId) t.projectId = realId;
+  });
+  (d.miscList || []).forEach(function (m) { if (m.id === tempId) m.id = realId; });
+  (d.logs || []).forEach(function (l) {
+    if (l.id === tempId) l.id = realId;
+    if (l.taskId === tempId) l.taskId = realId;
+    if (l.projectId === tempId) l.projectId = realId;
+  });
+  SYNC_ENGINE.queue.forEach(function (op) {
+    if (op.entityKey && op.entityKey.indexOf(':' + tempId) !== -1) {
+      op.entityKey = op.entityKey.replace(':' + tempId, ':' + realId);
+    }
+    if (op.payload) {
+      if (op.payload.id === tempId) op.payload.id = realId;
+      if (op.payload.taskId === tempId) op.payload.taskId = realId;
+      if (op.payload.miscId === tempId) op.payload.miscId = realId;
+      if (op.payload.projectId === tempId) op.payload.projectId = realId;
+    }
+  });
+  savePersistedQueue();
+  saveBootCache(d);
+  render(true);
+}
+
+function updateSyncPillFromQueue() {
+  const totalPending = SYNC_ENGINE.queue.length + SYNC_ENGINE.inFlightCount;
+  if (totalPending > 0) {
+    setSyncStatus('저장중 (' + totalPending + '건)', 'syncing');
+  } else if (STATE.data) {
+    const now = new Date();
+    const hm = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+    STATE.data.syncedAt = STATE.data.syncedAt || hm;
+    setSyncStatus('✓ 저장됨 ' + hm, 'ok');
+  }
+}
+
+function detectServerCapabilitiesFromData(data) {
+  if (!data) return;
+  const ver = String(data.apiVersion || '').trim();
+  if (!ver) {
+    // v5.3 server: lacks batchMutate and updateSchedule
+    SYNC_ENGINE.noBatchSupport = true;
+    SYNC_ENGINE.noSchedSupport = true;
+  } else if (ver === 'v5.4') {
+    SYNC_ENGINE.noBatchSupport = true;
+    SYNC_ENGINE.noSchedSupport = false;
+  } else {
+    SYNC_ENGINE.noBatchSupport = false;
+    SYNC_ENGINE.noSchedSupport = false;
+  }
+}
+
+/**
+ * Enqueues a mutation without blocking the UI, coalescing redundant pending edits
+ * on the same item while preserving strict ordering across all items!
+ */
+function enqueueSyncOp(entityKey, action, payload, tempId) {
+  if (!payload) return;
+  const existingIdx = SYNC_ENGINE.queue.findIndex(function (x) { return x.entityKey === entityKey; });
+
+  if (existingIdx !== -1) {
+    const prev = SYNC_ENGINE.queue[existingIdx];
+    const isStillNew = Boolean(prev.tempId);
+    const idPart = entityKey.split(':').slice(1).join(':');
+
+    if (entityKey.indexOf('task:') === 0 && (prev.action === 'saveTask' || action === 'saveTask' || isStillNew)) {
+      const mergedTask = buildSaveTaskPayloadFromState(idPart, isStillNew);
+      if (mergedTask) {
+        prev.action = 'saveTask';
+        prev.payload = mergedTask;
+      }
+    } else if (entityKey.indexOf('misc:') === 0 && (prev.action === 'saveMisc' || action === 'saveMisc' || isStillNew)) {
+      const mergedMisc = buildSaveMiscPayloadFromState(idPart, isStillNew);
+      if (mergedMisc) {
+        prev.action = 'saveMisc';
+        prev.payload = mergedMisc;
+      }
+    } else if (prev.action === action) {
+      prev.payload = Object.assign({}, prev.payload, payload);
+    } else {
+      SYNC_ENGINE.seqCounter += 1;
+      SYNC_ENGINE.queue.push({
+        seq: SYNC_ENGINE.seqCounter,
+        entityKey: entityKey,
+        action: action,
+        payload: payload,
+        tempId: tempId || ''
+      });
+    }
+  } else {
+    SYNC_ENGINE.seqCounter += 1;
+    SYNC_ENGINE.queue.push({
+      seq: SYNC_ENGINE.seqCounter,
+      entityKey: entityKey,
+      action: action,
+      payload: payload,
+      tempId: tempId || ''
+    });
+  }
+
+  savePersistedQueue();
+  updateSyncPillFromQueue();
+  scheduleSyncFlush(90);
+}
+
+function scheduleSyncFlush(delayMs) {
+  if (SYNC_ENGINE.timer) clearTimeout(SYNC_ENGINE.timer);
+  SYNC_ENGINE.timer = setTimeout(function () {
+    SYNC_ENGINE.timer = null;
+    processSyncQueue();
+  }, typeof delayMs === 'number' ? delayMs : 60);
+}
+
+function flushSyncQueueNow() {
+  if (SYNC_ENGINE.timer) {
+    clearTimeout(SYNC_ENGINE.timer);
+    SYNC_ENGINE.timer = null;
+  }
+  if (!hasPendingSyncWork()) return Promise.resolve();
+  return new Promise(function (resolve) {
+    SYNC_ENGINE.drainWaiters.push(resolve);
+    processSyncQueue();
+  });
+}
+
+function notifyQueueDrained() {
+  if (hasPendingSyncWork()) return;
+  while (SYNC_ENGINE.drainWaiters.length) {
+    const fn = SYNC_ENGINE.drainWaiters.shift();
+    try { fn(); } catch (e) {}
+  }
+}
+
+function translateSingleOpForServer(op) {
+  if (SYNC_ENGINE.noSchedSupport && op.action === 'updateSchedule') {
+    const p = op.payload || {};
+    if (p.kind === 'task') {
+      const tp = buildSaveTaskPayloadFromState(p.id, false);
+      if (tp) return { action: 'saveTask', payload: tp };
+    } else if (p.kind === 'misc') {
+      const mp = buildSaveMiscPayloadFromState(p.id, false);
+      if (mp) return { action: 'saveMisc', payload: mp };
+    }
+  }
+  if (SYNC_ENGINE.noSchedSupport && op.action === 'saveTask' && op.payload && op.payload.startTime) {
+    op.payload.memo = (stripTimeTag(op.payload.memo || '') + ' [⏰ ' + op.payload.startTime + '~' + (op.payload.endTime || op.payload.startTime) + ']').trim();
+  }
+  if (SYNC_ENGINE.noSchedSupport && op.action === 'saveMisc' && op.payload && op.payload.startTime) {
+    op.payload.content = (stripTimeTag(op.payload.content || '') + ' [⏰ ' + op.payload.startTime + '~' + (op.payload.endTime || op.payload.startTime) + ']').trim();
+  }
+  return { action: op.action, payload: op.payload };
+}
+
+async function processSyncQueue() {
+  if (SYNC_ENGINE.flushing) return;
+  if (!SYNC_ENGINE.queue.length) {
+    notifyQueueDrained();
+    return;
+  }
+
+  SYNC_ENGINE.flushing = true;
+  updateSyncPillFromQueue();
+
+  try {
+    while (SYNC_ENGINE.queue.length > 0) {
+      // Path A: Code.gs v5.5+ Batch Transaction (sends up to 25 rapid edits in ONE fast call!)
+      const canBatch = !SYNC_ENGINE.noBatchSupport &&
+        (SYNC_ENGINE.queue.length > 1 || SYNC_ENGINE.queue[0].action !== 'saveLog');
+
+      if (canBatch && SYNC_ENGINE.queue.every(function (x) { return x.action !== 'saveLog'; })) {
+        const batch = SYNC_ENGINE.queue.splice(0, 25);
+        SYNC_ENGINE.inFlightCount = batch.length;
+        savePersistedQueue();
+        updateSyncPillFromQueue();
+
+        try {
+          const res = await apiCall('batchMutate', { ops: batch });
+          SYNC_ENGINE.inFlightCount = 0;
+          if (res && res.idRemap) {
+            Object.keys(res.idRemap).forEach(function (oldId) {
+              remapTempIdInClientState(oldId, res.idRemap[oldId]);
+            });
+          }
+          if (res && res.syncedAt && STATE.data) STATE.data.syncedAt = res.syncedAt;
+          saveBootCache(STATE.data);
+          updateSyncPillFromQueue();
+          continue;
+        } catch (batchErr) {
+          SYNC_ENGINE.inFlightCount = 0;
+          const bMsg = String(batchErr && batchErr.message ? batchErr.message : batchErr);
+          if (bMsg.indexOf('알 수 없는 API action') !== -1) {
+            // Backend is v5.4 or v5.3 -> latch noBatchSupport and replay sequentially without losing anything!
+            SYNC_ENGINE.noBatchSupport = true;
+            SYNC_ENGINE.queue = batch.concat(SYNC_ENGINE.queue);
+            savePersistedQueue();
+          } else {
+            // Network/auth failure: preserve batch at head of queue for retry
+            SYNC_ENGINE.queue = batch.concat(SYNC_ENGINE.queue);
+            savePersistedQueue();
+            throw batchErr;
+          }
+        }
+      }
+
+      // Path B: Sequential FIFO Execution (for v5.3 / v5.4 servers or saveLog)
+      const op = SYNC_ENGINE.queue.shift();
+      SYNC_ENGINE.inFlightCount = 1;
+      savePersistedQueue();
+      updateSyncPillFromQueue();
+
+      try {
+        const translated = translateSingleOpForServer(op);
+        const resSingle = await apiCall(translated.action, translated.payload);
+        SYNC_ENGINE.inFlightCount = 0;
+
+        // ★ 중요: STATE.data를 이전 요청의 늦은 resSingle.data로 덮어쓰지 않음! (연속 수정 유실 원천 차단)
+        if (op.tempId && resSingle && resSingle.id && resSingle.id !== op.tempId) {
+          remapTempIdInClientState(op.tempId, resSingle.id);
+        }
+        if (resSingle && resSingle.data && resSingle.data.apiVersion) {
+          STATE.data.apiVersion = resSingle.data.apiVersion;
+          detectServerCapabilitiesFromData(resSingle.data);
+        }
+        saveBootCache(STATE.data);
+        updateSyncPillFromQueue();
+      } catch (singleErr) {
+        SYNC_ENGINE.inFlightCount = 0;
+        const sMsg = String(singleErr && singleErr.message ? singleErr.message : singleErr);
+        if (sMsg.indexOf('알 수 없는 API action') !== -1 && op.action === 'updateSchedule' && !SYNC_ENGINE.noSchedSupport) {
+          SYNC_ENGINE.noSchedSupport = true;
+          if ( op.payload && op.payload.kind === 'gcal' ) {
+            showToast('구글 캘린더 일정 이동은 Code.gs v5.5 배포 후 활성화됩니다.', 'err');
+          } else {
+            SYNC_ENGINE.queue.unshift(op);
+            savePersistedQueue();
+            continue;
+          }
+        } else {
+          SYNC_ENGINE.queue.unshift(op);
+          savePersistedQueue();
+          throw singleErr;
+        }
+      }
+    }
+  } catch (err) {
+    setSyncStatus('미저장 ' + SYNC_ENGINE.queue.length + '건 (재시도: 🔄)', 'warn');
+    if (err.message !== 'AUTH_REQUIRED' && err.message !== 'API_URL_MISSING') {
+      showToast('백그라운드 저장 지연: ' + err.message + ' (우측 상단 🔄 클릭 시 재전송)', 'err');
+    }
+  } finally {
+    SYNC_ENGINE.flushing = false;
+    SYNC_ENGINE.inFlightCount = 0;
+    if (SYNC_ENGINE.queue.length === 0) {
+      updateSyncPillFromQueue();
+      notifyQueueDrained();
+    }
+  }
+}
+
+/* ==========================================================================
+   3B. Data Load & Navigation
    ========================================================================== */
 function syncNavButtons() {
   document.querySelectorAll('#desktopNav button, #mobileNav button').forEach(function (b) {
@@ -479,6 +891,7 @@ function syncNavButtons() {
 
 function applyLoadedData(data, preserveScroll) {
   normalizeLoadedData(data);
+  detectServerCapabilitiesFromData(data);
   STATE.data = data;
   if (!STATE.ganttStart) {
     STATE.ganttStart = addDays(data.today, -5);
@@ -498,10 +911,23 @@ function applyLoadedData(data, preserveScroll) {
 async function loadData(showFeedback) {
   const btn = document.getElementById('btnRefresh');
   if (btn) btn.classList.add('spinning');
-  setSyncStatus('동기화중', '');
 
   try {
+    // 대기중인 로컬 변경사항이 있으면 먼저 시트에 모두 반영한 뒤 최신 데이터를 가져옴!
+    if (SYNC_ENGINE.queue.length > 0 && ((getApiUrl() && getPin()) || isAppsScriptModalEnv() || window.__MOCK_API__)) {
+      setSyncStatus('대기중 ' + SYNC_ENGINE.queue.length + '건 저장중', 'syncing');
+      await flushSyncQueueNow();
+    }
+
+    setSyncStatus('동기화중', '');
     const res = await apiCall('init', {});
+
+    // init 호출 도중에 사용자가 새로 수정/드래그한 항목이 생겼다면 덮어쓰기 방지!
+    if (hasPendingSyncWork()) {
+      updateSyncPillFromQueue();
+      return;
+    }
+
     const data = normalizeLoadedData(res.data);
     saveBootCache(data);
     applyLoadedData(data, true);
@@ -511,7 +937,7 @@ async function loadData(showFeedback) {
     if (err.message !== 'AUTH_REQUIRED' && err.message !== 'API_URL_MISSING') {
       showToast(err.message, 'err');
       if (STATE.data) {
-        setSyncStatus('오프라인 캐시', 'warn');
+        setSyncStatus(SYNC_ENGINE.queue.length ? ('미저장 ' + SYNC_ENGINE.queue.length + '건') : '오프라인 캐시', 'warn');
       } else {
         document.getElementById('appRoot').innerHTML =
           '<div class="card empty-box">서버와 연결되지 않았습니다.<br><small style="color:var(--text-muted);">' + esc(err.message) + '</small><br><br><button type="button" class="btn btn-primary" onclick="openSettingsModal()">⚙️ 연결 설정 열기</button></div>';
@@ -1473,79 +1899,14 @@ function applyOptimisticScheduleUpdate(item, next) {
   return null;
 }
 
-async function persistScheduleChange(changePayload) {
+function persistScheduleChange(changePayload) {
   if (!changePayload) return;
-  saveBootCache(STATE.data);
-  updateHeaderBadges();
-  render(true);
-  setSyncStatus('일정 저장중', '');
-
-  try {
-    const res = await apiCall('updateSchedule', changePayload);
-    if (res && res.data) {
-      normalizeLoadedData(res.data);
-      saveBootCache(res.data);
-      applyLoadedData(res.data, true);
-    }
-    setSyncStatus('동기화 완료', 'ok');
-    const timeNote = (!changePayload.allDay && changePayload.startTime)
-      ? ' (' + changePayload.startTime + '~' + changePayload.endTime + ')'
-      : '';
-    showToast('일정 이동·시간 변경이 저장되었습니다' + timeNote, 'ok');
-  } catch (err) {
-    const msg = String(err && err.message ? err.message : err);
-    // Seamless fallback if user's deployed /exec is still on Code.gs v5.3
-    if (msg.indexOf('알 수 없는 API action') !== -1 && (changePayload.kind === 'task' || changePayload.kind === 'misc')) {
-      try {
-        const tag = (!changePayload.allDay && changePayload.startTime)
-          ? ' [⏰ ' + changePayload.startTime + '~' + (changePayload.endTime || changePayload.startTime) + ']'
-          : '';
-        let resFb;
-        if (changePayload.kind === 'task') {
-          const t = STATE.data.tasks.find(function (x) { return x.id === changePayload.id; });
-          resFb = await apiCall('saveTask', {
-            id: t.id,
-            projectId: t.projectId,
-            phase: t.phase,
-            name: t.name,
-            status: t.status,
-            startDate: changePayload.startDate,
-            dueDate: changePayload.dueDate,
-            progress: t.progress,
-            memo: (stripTimeTag(t.memo) + tag).trim(),
-            startTime: changePayload.startTime || '',
-            endTime: changePayload.endTime || ''
-          });
-        } else {
-          const m = STATE.data.miscList.find(function (x) { return x.id === changePayload.id; });
-          resFb = await apiCall('saveMisc', {
-            id: m.id,
-            date: changePayload.date,
-            category: m.category,
-            status: m.status,
-            owner: m.owner,
-            content: (stripTimeTag(m.content) + tag).trim(),
-            startTime: changePayload.startTime || '',
-            endTime: changePayload.endTime || ''
-          });
-        }
-        if (resFb && resFb.data) {
-          normalizeLoadedData(resFb.data);
-          saveBootCache(resFb.data);
-          applyLoadedData(resFb.data, true);
-        }
-        setSyncStatus('동기화 완료', 'ok');
-        showToast('일정이 시트에 저장되었습니다.', 'ok');
-        return;
-      } catch (fbErr) {
-        setSyncStatus('저장 실패', 'warn');
-        showToast('저장 실패: ' + fbErr.message, 'err');
-        return;
-      }
-    }
-    setSyncStatus('저장 실패', 'warn');
-    showToast('일정 저장 실패: ' + msg, 'err');
-  }
+  commitLocalOptimisticRender();
+  enqueueSyncOp(
+    changePayload.kind + ':' + changePayload.id,
+    'updateSchedule',
+    Object.assign({ fast: true }, changePayload)
+  );
 }
 
 (function attachCalendarPointerEngine() {
@@ -2563,31 +2924,44 @@ function openProjectModal(pid) {
   );
 }
 
-async function submitProject() {
+function submitProject() {
   const name = document.getElementById('fPrjName').value.trim();
   if (!name) { showToast('프로젝트명을 입력하세요.', 'err'); return; }
-  const btn = document.getElementById('btnSavePrj');
-  btn.disabled = true; btn.textContent = '저장 중...';
-  try {
-    const res = await apiCall('saveProject', {
-      id: document.getElementById('fPrjId').value,
-      name: name,
-      category: document.getElementById('fPrjCat').value,
-      status: document.getElementById('fPrjStat').value,
-      priority: document.getElementById('fPrjPrio').value,
-      budget: document.getElementById('fPrjBudget').value,
-      startDate: document.getElementById('fPrjStart').value,
-      endDate: document.getElementById('fPrjEnd').value,
-      note: document.getElementById('fPrjNote').value
-    });
-    saveBootCache(res.data);
-    applyLoadedData(res.data, true);
-    closeModal();
-    showToast('프로젝트가 저장되었습니다 (' + res.id + ')', 'ok');
-  } catch (err) {
-    btn.disabled = false; btn.textContent = '저장';
-    showToast('저장 실패: ' + err.message, 'err');
+
+  const existingId = document.getElementById('fPrjId').value.trim();
+  const isNew = !existingId;
+  const localId = existingId || generateLocalNextId(STATE.data.projects, 'PRJ-');
+  const prjFields = {
+    name: name,
+    category: document.getElementById('fPrjCat').value,
+    status: document.getElementById('fPrjStat').value,
+    priority: document.getElementById('fPrjPrio').value,
+    budget: document.getElementById('fPrjBudget').value,
+    startDate: document.getElementById('fPrjStart').value,
+    endDate: document.getElementById('fPrjEnd').value,
+    note: document.getElementById('fPrjNote').value
+  };
+
+  if (isNew) {
+    STATE.data.projects.push(Object.assign({
+      id: localId,
+      progress: 0,
+      totalTasks: 0,
+      doneTasks: 0,
+      lastLogDate: '',
+      folderUrl: ''
+    }, prjFields));
+  } else {
+    const p = STATE.data.projects.find(function (x) { return x.id === existingId; });
+    if (p) Object.assign(p, prjFields);
   }
+
+  closeModal();
+  commitLocalOptimisticRender();
+  enqueueSyncOp('prj:' + localId, 'saveProject', Object.assign({
+    id: isNew ? '' : existingId,
+    fast: true
+  }, prjFields), isNew ? localId : '');
 }
 
 function openTaskModal(tid, presetPrjId, presetSched) {
@@ -2637,7 +3011,7 @@ function openTaskModal(tid, presetPrjId, presetSched) {
   );
 }
 
-async function submitTask() {
+function submitTask() {
   const name = document.getElementById('fTaskName').value.trim();
   if (!name) { showToast('세부작업명을 입력하세요.', 'err'); return; }
   const stTime = document.getElementById('fTaskStartTime').value;
@@ -2646,34 +3020,39 @@ async function submitTask() {
     enTime = minsToTime(Math.min(1440, timeToMins(stTime) + 60));
   }
   const cleanMemo = stripTimeTag(document.getElementById('fTaskMemo').value);
-  const v53CompatibleMemo = (!STATE.data.apiVersion && stTime)
-    ? (cleanMemo + ' [⏰ ' + stTime + '~' + enTime + ']').trim()
-    : cleanMemo;
+  const existingId = document.getElementById('fTaskId').value.trim();
+  const isNew = !existingId;
+  const localId = existingId || generateLocalNextId(STATE.data.tasks, 'TASK-');
+  const statusVal = document.getElementById('fTaskStat').value;
+  const pctVal = statusVal === '완료' ? 100 : Number(document.getElementById('fTaskPct').value);
+  const sDateVal = document.getElementById('fTaskStart').value;
+  const dDateVal = document.getElementById('fTaskDue').value || sDateVal;
+  const prjIdVal = document.getElementById('fTaskPrj').value;
+  const phaseVal = document.getElementById('fTaskPhase').value;
 
-  const btn = document.getElementById('btnSaveTask');
-  btn.disabled = true; btn.textContent = '저장 중...';
-  try {
-    const res = await apiCall('saveTask', {
-      id: document.getElementById('fTaskId').value,
-      projectId: document.getElementById('fTaskPrj').value,
-      phase: document.getElementById('fTaskPhase').value,
-      name: name,
-      status: document.getElementById('fTaskStat').value,
-      startDate: document.getElementById('fTaskStart').value,
-      dueDate: document.getElementById('fTaskDue').value,
-      progress: Number(document.getElementById('fTaskPct').value),
-      memo: v53CompatibleMemo,
-      startTime: stTime,
-      endTime: stTime ? enTime : ''
-    });
-    saveBootCache(res.data);
-    applyLoadedData(res.data, true);
-    closeModal();
-    showToast('세부작업이 저장되었습니다 (' + res.id + ')', 'ok');
-  } catch (err) {
-    btn.disabled = false; btn.textContent = '저장';
-    showToast('저장 실패: ' + err.message, 'err');
+  const taskFields = {
+    projectId: prjIdVal,
+    phase: phaseVal,
+    name: name,
+    status: statusVal,
+    startDate: sDateVal,
+    dueDate: dDateVal,
+    progress: pctVal,
+    memo: cleanMemo,
+    startTime: stTime || '',
+    endTime: stTime ? enTime : ''
+  };
+
+  if (isNew) {
+    STATE.data.tasks.push(Object.assign({ id: localId, projectName: '', delayStatus: '정상' }, taskFields));
+  } else {
+    const t = STATE.data.tasks.find(function (x) { return x.id === existingId; });
+    if (t) Object.assign(t, taskFields);
   }
+
+  closeModal();
+  commitLocalOptimisticRender();
+  enqueueSyncOp('task:' + localId, 'saveTask', buildSaveTaskPayloadFromState(localId, isNew), isNew ? localId : '');
 }
 
 function openMiscModal(mid, presetSched) {
@@ -2711,7 +3090,7 @@ function openMiscModal(mid, presetSched) {
   );
 }
 
-async function submitMisc() {
+function submitMisc() {
   const rawInput = document.getElementById('fMiscContent').value.trim();
   if (!rawInput) { showToast('내용을 입력하세요.', 'err'); return; }
   const stTime = document.getElementById('fMiscStartTime').value;
@@ -2720,31 +3099,30 @@ async function submitMisc() {
     enTime = minsToTime(Math.min(1440, timeToMins(stTime) + 60));
   }
   const cleanContent = stripTimeTag(rawInput);
-  const v53CompatibleContent = (!STATE.data.apiVersion && stTime)
-    ? (cleanContent + ' [⏰ ' + stTime + '~' + enTime + ']').trim()
-    : cleanContent;
+  const existingId = document.getElementById('fMiscId').value.trim();
+  const isNew = !existingId;
+  const localId = existingId || generateLocalNextId(STATE.data.miscList, 'MISC-');
 
-  const btn = document.getElementById('btnSaveMisc');
-  btn.disabled = true; btn.textContent = '저장 중...';
-  try {
-    const res = await apiCall('saveMisc', {
-      id: document.getElementById('fMiscId').value,
-      date: document.getElementById('fMiscDate').value,
-      category: document.getElementById('fMiscCat').value,
-      status: document.getElementById('fMiscStat').value,
-      owner: document.getElementById('fMiscOwner').value,
-      content: v53CompatibleContent,
-      startTime: stTime,
-      endTime: stTime ? enTime : ''
-    });
-    saveBootCache(res.data);
-    applyLoadedData(res.data, true);
-    closeModal();
-    showToast('잡무 기록이 저장되었습니다 (' + res.id + ')', 'ok');
-  } catch (err) {
-    btn.disabled = false; btn.textContent = '저장';
-    showToast('저장 실패: ' + err.message, 'err');
+  const miscFields = {
+    date: document.getElementById('fMiscDate').value || STATE.data.today,
+    category: document.getElementById('fMiscCat').value,
+    status: document.getElementById('fMiscStat').value,
+    owner: document.getElementById('fMiscOwner').value.trim(),
+    content: cleanContent,
+    startTime: stTime || '',
+    endTime: stTime ? enTime : ''
+  };
+
+  if (isNew) {
+    STATE.data.miscList.unshift(Object.assign({ id: localId }, miscFields));
+  } else {
+    const m = STATE.data.miscList.find(function (x) { return x.id === existingId; });
+    if (m) Object.assign(m, miscFields);
   }
+
+  closeModal();
+  commitLocalOptimisticRender();
+  enqueueSyncOp('misc:' + localId, 'saveMisc', buildSaveMiscPayloadFromState(localId, isNew), isNew ? localId : '');
 }
 
 function openGcalModal(evId) {
@@ -2947,39 +3325,92 @@ async function submitLog() {
   if (!taskId) { showToast('관련 작업(TASK-ID)을 선택하세요.', 'err'); return; }
   if (!summary) { showToast('진행요약(제목)을 입력하세요.', 'err'); return; }
 
+  const existingId = document.getElementById('fLogId').value.trim();
+  const logDate = document.getElementById('fLogDate').value || STATE.data.today;
+  const logType = document.getElementById('fLogType').value;
+  const details = document.getElementById('fLogDetails').value;
+  const issues = document.getElementById('fLogIssues').value;
+  const nextAction = document.getElementById('fLogNext').value;
+  const linkedTask = STATE.data.tasks.find(function (x) { return x.id === taskId; }) || {};
+  const totalPhotos = STATE.pendingPhotos.length;
+
+  // 사진 첨부가 없는 일반 텍스트 진행로그는 0초 즉시 반영 + 백그라운드 저장!
+  if (totalPhotos === 0) {
+    const isNew = !existingId;
+    const localId = existingId || generateLocalNextId(STATE.data.logs, 'LOG-');
+    const logObj = {
+      id: localId,
+      date: logDate,
+      projectId: linkedTask.projectId || '',
+      projectName: linkedTask.projectName || '',
+      taskId: taskId,
+      logType: logType,
+      summary: summary,
+      details: details,
+      issues: issues,
+      nextAction: nextAction,
+      reportUrl: ''
+    };
+    if (isNew) {
+      STATE.data.logs.unshift(logObj);
+    } else {
+      const target = STATE.data.logs.find(function (x) { return x.id === existingId; });
+      if (target) {
+        logObj.reportUrl = target.reportUrl || '';
+        Object.assign(target, logObj);
+      }
+    }
+    closeModal();
+    commitLocalOptimisticRender();
+    showToast('진행로그가 즉시 반영되었습니다 (백그라운드 저장중)', 'ok');
+    enqueueSyncOp('log:' + localId, 'saveLog', {
+      id: isNew ? '' : existingId,
+      taskId: taskId,
+      projectId: linkedTask.projectId || '',
+      date: logDate,
+      logType: logType,
+      summary: summary,
+      details: details,
+      issues: issues,
+      nextAction: nextAction,
+      fast: true
+    }, isNew ? localId : '');
+    return;
+  }
+
   const btn = document.getElementById('btnSaveLog');
   btn.disabled = true; btn.textContent = '로그 저장 중...';
 
   try {
+    await flushSyncQueueNow();
     const res = await apiCall('saveLog', {
-      id: document.getElementById('fLogId').value,
+      id: existingId,
       taskId: taskId,
-      date: document.getElementById('fLogDate').value,
-      logType: document.getElementById('fLogType').value,
+      date: logDate,
+      logType: logType,
       summary: summary,
-      details: document.getElementById('fLogDetails').value,
-      issues: document.getElementById('fLogIssues').value,
-      nextAction: document.getElementById('fLogNext').value
+      details: details,
+      issues: issues,
+      nextAction: nextAction
     });
 
-    const totalPhotos = STATE.pendingPhotos.length;
     for (let i = 0; i < totalPhotos; i++) {
       btn.textContent = '사진 업로드 (' + (i + 1) + '/' + totalPhotos + ')...';
       await apiCall('uploadPhoto', {
         logId: res.id,
-        projectId: res.projectId,
-        taskId: res.taskId,
+        projectId: res.projectId || linkedTask.projectId || '',
+        taskId: res.taskId || taskId,
         caption: STATE.pendingPhotos[i].caption || summary,
         base64Data: STATE.pendingPhotos[i].dataUrl,
         mimeType: STATE.pendingPhotos[i].mimeType
       });
     }
 
-    const latest = totalPhotos > 0 ? (await apiCall('init', {})).data : res.data;
+    const latest = (await apiCall('init', {})).data;
     saveBootCache(latest);
     applyLoadedData(latest, true);
     closeModal();
-    showToast('진행로그 저장 완료' + (totalPhotos ? ' (사진 ' + totalPhotos + '장 포함)' : ''), 'ok');
+    showToast('진행로그 저장 완료 (사진 ' + totalPhotos + '장 포함)', 'ok');
   } catch (err) {
     btn.disabled = false; btn.textContent = '저장';
     showToast('저장 실패: ' + err.message, 'err');
@@ -3092,29 +3523,27 @@ function openLightbox(fileRef, caption) {
 /* ==========================================================================
    10. One-Click Actions (Report, Folder, Calendar, Status Toggle)
    ========================================================================== */
-async function runToggleTask(taskId, markDone) {
-  showToast(markDone ? '완료 처리 중...' : '진행중으로 변경 중...', '');
-  try {
-    const res = await apiCall('toggleTaskDone', { taskId: taskId, markDone: markDone });
-    saveBootCache(res.data);
-    applyLoadedData(res.data, true);
-    showToast(markDone ? '작업 완료 처리됨' : '진행중으로 변경됨', 'ok');
-  } catch (err) { showToast(err.message, 'err'); }
+function runToggleTask(taskId, markDone) {
+  const t = STATE.data && STATE.data.tasks.find(function (x) { return x.id === taskId; });
+  if (!t) return;
+  t.status = markDone ? '완료' : '진행중';
+  t.progress = markDone ? 100 : (t.progress >= 100 ? 50 : t.progress);
+  commitLocalOptimisticRender();
+  enqueueSyncOp('task:' + taskId, 'toggleTaskDone', { taskId: taskId, markDone: Boolean(markDone), fast: true });
 }
 
-async function runCycleMisc(miscId, nextStatus) {
-  showToast('상태 변경 중...', '');
-  try {
-    const res = await apiCall('cycleMiscStatus', { miscId: miscId, nextStatus: nextStatus });
-    saveBootCache(res.data);
-    applyLoadedData(res.data, true);
-    showToast('상태를 "' + nextStatus + '"(으)로 변경했습니다.', 'ok');
-  } catch (err) { showToast(err.message, 'err'); }
+function runCycleMisc(miscId, nextStatus) {
+  const m = STATE.data && STATE.data.miscList.find(function (x) { return x.id === miscId; });
+  if (!m) return;
+  m.status = String(nextStatus || '완료');
+  commitLocalOptimisticRender();
+  enqueueSyncOp('misc:' + miscId, 'cycleMiscStatus', { miscId: miscId, nextStatus: m.status, fast: true });
 }
 
 async function runGenerateReport(logId) {
   showToast('사진보고서 생성 중... (현장사진 자동 삽입)', '');
   try {
+    await flushSyncQueueNow();
     const res = await apiCall('generateReport', { logId: logId });
     saveBootCache(res.data);
     applyLoadedData(res.data, true);
@@ -3127,6 +3556,7 @@ async function runGenerateReport(logId) {
 async function runCreateFolder(projectId) {
   showToast('프로젝트 전용 폴더 생성 중...', '');
   try {
+    await flushSyncQueueNow();
     const res = await apiCall('createProjectFolder', { projectId: projectId });
     saveBootCache(res.data);
     applyLoadedData(res.data, true);
@@ -3139,6 +3569,7 @@ async function runCreateFolder(projectId) {
 async function runCalendarSync() {
   showToast('구글 캘린더 일정 동기화 중...', '');
   try {
+    await flushSyncQueueNow();
     const res = await apiCall('syncCalendar', {});
     saveBootCache(res.data);
     applyLoadedData(res.data, true);
@@ -3149,6 +3580,7 @@ async function runCalendarSync() {
 async function runPushWbs() {
   showToast('WBS 작업을 구글 캘린더에 등록 중...', '');
   try {
+    await flushSyncQueueNow();
     const res = await apiCall('pushWbsCalendar', {});
     saveBootCache(res.data);
     applyLoadedData(res.data, true);
@@ -3157,10 +3589,19 @@ async function runPushWbs() {
 }
 
 /* ==========================================================================
-   11. Instant Boot (Cached snapshot + Live API / Apps Script Modal)
+   11. Instant Boot (Cached snapshot + Pending Queue Replay + Live API)
    ========================================================================== */
 (function boot() {
   syncNavButtons();
+  loadPersistedQueue();
+
+  window.addEventListener('beforeunload', function (e) {
+    if (hasPendingSyncWork()) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+
   if (isAppsScriptModalEnv()) {
     const btnSet = document.getElementById('btnSettings');
     if (btnSet) btnSet.classList.add('hidden');
@@ -3171,7 +3612,7 @@ async function runPushWbs() {
     const cached = loadBootCache();
     if (cached && cached.projects && !window.__MOCK_API__) {
       applyLoadedData(cached, false);
-      setSyncStatus('캐시 표시중', '');
+      setSyncStatus(SYNC_ENGINE.queue.length ? ('대기중 ' + SYNC_ENGINE.queue.length + '건 전송...') : '캐시 표시중', SYNC_ENGINE.queue.length ? 'syncing' : '');
     }
   }
   loadData(false);

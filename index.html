@@ -18,7 +18,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css?v=5.4.0">
+  <link rel="stylesheet" href="./styles.css?v=5.5.0">
 </head>
 <body>
 
@@ -89,13 +89,13 @@
   <main class="main">
     <!-- Connection Diagnostic Card (shown when API URL missing or CORS/Auth deploy error) -->
     <div id="connErrorCard" class="card conn-err-card hidden">
-      <h2 class="sec-title" style="color:var(--danger);margin-bottom:8px;">⚠️ 백엔드(Apps Script v5.4) 연결 확인이 필요합니다</h2>
+      <h2 class="sec-title" style="color:var(--danger);margin-bottom:8px;">⚠️ 백엔드(Apps Script v5.5) 연결 확인이 필요합니다</h2>
       <p id="connErrorMsg" style="font-size:13px;color:var(--text-sub);margin:0 0 10px;line-height:1.55;">
         아직 Apps Script JSON API 주소가 등록되지 않았거나, 웹앱 배포 권한이 「모든 사용자」로 설정되지 않았습니다.
       </p>
       <div class="conn-guide-box">
         <strong>✅ 30초 연결 방법 (구글 시트 PC 화면):</strong><br>
-        1. 시트 상단 <strong>[확장 프로그램 ▸ Apps Script]</strong>에 최신 <strong>Code.gs v5.4</strong> 저장<br>
+        1. 시트 상단 <strong>[확장 프로그램 ▸ Apps Script]</strong>에 최신 <strong>Code.gs v5.5</strong> 저장<br>
         2. 우측 상단 <strong>[배포 ▸ 새 배포]</strong> → 유형: <strong>웹 앱</strong> · <strong>다음 사용자로 실행: 나</strong> · <strong>액세스 권한: 「모든 사용자」</strong><br>
         3. 발급된 <code>https://script.google.com/macros/s/.../exec</code> 주소를 시트 <strong>[앱_보안설정] B4</strong>에 붙여넣고, <strong>B6 원클릭 링크</strong>로 접속하거나 아래 설정에 입력<br>
         <span style="color:var(--text-muted);font-size:11.5px;">(※ 데이터 보안은 시트 [앱_보안설정] B5 접속 암호와 연속 실패 자동 잠금으로 보호됩니다.)</span>
@@ -172,7 +172,7 @@
         <div class="form-group">
           <label class="form-label" for="cfgApiUrl">Apps Script JSON API 주소 (/exec)</label>
           <input type="url" class="input" id="cfgApiUrl" placeholder="https://script.google.com/macros/s/.../exec">
-          <div class="sec-sub" style="margin-top:4px;">Code.gs v5.4 웹앱 배포 후 발급된 <code>/exec</code> 주소를 입력하세요.</div>
+          <div class="sec-sub" style="margin-top:4px;">Code.gs v5.5 웹앱 배포 후 발급된 <code>/exec</code> 주소를 입력하세요.</div>
         </div>
         <div class="form-group">
           <label class="form-label" for="cfgPin">사내 접속 암호 (PIN)</label>
@@ -199,6 +199,6 @@
   <!-- Toast -->
   <div class="toast hidden" id="toastEl" role="status" aria-live="polite"></div>
 
-  <script src="./app.js?v=5.4.0"></script>
+  <script src="./app.js?v=5.5.0"></script>
 </body>
 </html>
