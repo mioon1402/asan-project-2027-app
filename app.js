@@ -1,6 +1,7 @@
 /* ==========================================================================
-   2027 Project Management Mobile PWA — Client Logic (app.js v5.5)
-   Standalone GitHub Pages PWA + Google Sheets Modal + Fast JSON API (v5.5)
+   2027 Project Management Mobile PWA — Client Logic (app.js v5.6)
+   Standalone GitHub Pages PWA + Google Sheets Modal + Fast JSON API (v5.6)
+   - Continuing Multi-Day Schedule Arrow Chains (SVG Curves + >> 날짜 Auto-Chain)
    - Instant 0ms Optimistic UI + Ordered/Batched Background Sync Queue (SYNC_ENGINE)
    - Unified Drag & Drop Calendar (세부작업_WBS + 잡무_및_구매기록 + 구글캘린더_일정)
    - Month / Week / Day (10-Minute Precision Drag & Resize Time-Blocking)
@@ -63,6 +64,10 @@ const STATE = {
   calSources: { task: true, misc: true, gcal: true },
   calHideDone: false,
   calZoom: 'normal',        // 'compact' (14px) | 'normal' (22px) | 'wide' (30px) per 10 mins
+  calShowAllArrows: false,  // toggle all chain SVG arrows ON/OFF
+  calHoverChainId: '',      // currently hovered chain ID for spotlight + animated arrows
+  calLinkMode: false,       // click-to-link predecessor -> successor mode
+  calLinkSourceUid: '',     // selected predecessor UID in calLinkMode
   calScrollTop: null,
   calNeedsAutoScroll: true,
   ganttScale: 'day',        // 'day' | 'week' | 'month'
@@ -362,13 +367,24 @@ function formatDurationKr(mins) {
 }
 
 function extractInlineTimeTag(text) {
-  const raw = String(text || '');
-  const m = raw.match(/\[⏰\s*(\d{1,2}:\d{2})\s*~\s*(\d{1,2}:\d{2})\s*\]/);
-  if (!m) return { cleanText: raw, startTime: '', endTime: '' };
+  let raw = String(text || '');
+  let st = '', et = '', prev = '';
+  const tm = raw.match(/\[⏰\s*(\d{1,2}:\d{2})\s*~\s*(\d{1,2}:\d{2})\s*\]/);
+  if (tm) {
+    st = cleanHHMM(tm[1]);
+    et = cleanHHMM(tm[2]);
+    raw = raw.replace(/\s*\[⏰\s*\d{1,2}:\d{2}\s*~\s*\d{1,2}:\d{2}\s*\]/g, '');
+  }
+  const lm = raw.match(/\[🔗\s*([A-Za-z0-9:_-]+)\s*\]/);
+  if (lm) {
+    prev = String(lm[1] || '').trim();
+    raw = raw.replace(/\s*\[🔗\s*[A-Za-z0-9:_-]+\s*\]/g, '');
+  }
   return {
-    cleanText: raw.replace(/\s*\[⏰\s*\d{1,2}:\d{2}\s*~\s*\d{1,2}:\d{2}\s*\]/g, '').trim(),
-    startTime: cleanHHMM(m[1]),
-    endTime: cleanHHMM(m[2])
+    cleanText: raw.trim(),
+    startTime: st,
+    endTime: et,
+    prevId: prev
   };
 }
 
@@ -383,6 +399,7 @@ function normalizeLoadedData(data) {
     t.memo = parsed.cleanText;
     t.startTime = cleanHHMM(t.startTime) || parsed.startTime || '';
     t.endTime = cleanHHMM(t.endTime) || parsed.endTime || '';
+    t.prevId = String(t.prevId || parsed.prevId || '').trim();
     if (t.startTime && !t.endTime) {
       t.endTime = minsToTime(Math.min(1440, timeToMins(t.startTime) + 60));
     }
@@ -392,6 +409,7 @@ function normalizeLoadedData(data) {
     m.content = parsed.cleanText;
     m.startTime = cleanHHMM(m.startTime) || parsed.startTime || '';
     m.endTime = cleanHHMM(m.endTime) || parsed.endTime || '';
+    m.prevId = String(m.prevId || parsed.prevId || '').trim();
     if (m.startTime && !m.endTime) {
       m.endTime = minsToTime(Math.min(1440, timeToMins(m.startTime) + 60));
     }
@@ -400,6 +418,186 @@ function normalizeLoadedData(data) {
     if (!ev.id) ev.id = 'gcal-idx-' + idx;
   });
   return data;
+}
+
+function resolveMiscInlineDate(token, baseYmd) {
+  const tok = String(token || '').trim();
+  if (!tok) return '';
+  const full = tok.match(/^(20\d{2})-(\d{1,2})-(\d{1,2})$/);
+  if (full) {
+    const y = Number(full[1]), mo = Number(full[2]), da = Number(full[3]);
+    const dt = new Date(y, mo - 1, da);
+    if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== da) return '';
+    return toYMD(dt);
+  }
+  const md = tok.match(/^(\d{1,2})\/(\d{1,2})$/);
+  if (md) {
+    const mo = Number(md[1]), da = Number(md[2]);
+    if (mo < 1 || mo > 12 || da < 1 || da > 31) return '';
+    const baseDt = parseYMD(baseYmd) || parseYMD(STATE.data && STATE.data.today) || new Date();
+    const baseYr = baseDt.getFullYear();
+    const baseMo = baseDt.getMonth() + 1;
+    let yr = baseYr;
+    if (baseMo >= 10 && mo <= 3) yr = baseYr + 1;
+    else if (baseMo <= 2 && mo >= 11) yr = baseYr - 1;
+    const dt = new Date(yr, mo - 1, da);
+    if (dt.getMonth() !== mo - 1 || dt.getDate() !== da) return '';
+    return toYMD(dt);
+  }
+  return '';
+}
+
+/**
+ * Parses multi-day continuing logs inside a single 잡무_및_구매기록 memo
+ * (e.g. "ZR9 라인 전기배관 공사 > 12/8 전선관 공사... >>12/9 ... >> 12/14 분전함...")
+ * Returns null if fewer than 2 distinct dates exist, or an ordered array of step descriptors:
+ * [{ date, detail, topic, startTime, endTime, isPrefixStep, stepIndex, totalSteps }]
+ */
+function parseMiscInlineSteps(m) {
+  if (!m || !m.content) return null;
+  const raw = String(m.content || '');
+  if (raw.indexOf('>') === -1) return null;
+
+  const re = /(>>?)\s*(?:(?:차주|금일|명일|내일)\s*)?((?:20\d{2}-\d{1,2}-\d{1,2})|(?:\d{1,2}\/\d{1,2}))(?![\/\d])/g;
+  const matches = [];
+  let hit;
+  while ((hit = re.exec(raw)) !== null) {
+    const ymd = resolveMiscInlineDate(hit[2], m.date);
+    if (ymd) {
+      matches.push({
+        index: hit.index,
+        endIndex: hit.index + hit[0].length,
+        ymd: ymd,
+        token: hit[2]
+      });
+    }
+  }
+  if (!matches.length) return null;
+
+  const prefixText = raw.slice(0, matches[0].index).replace(/[\s\-:·]+$/, '').trim();
+  const topic = prefixText ? firstLine(prefixText) : '';
+  const byDate = {};
+  const orderedDates = [];
+
+  function addStepSegment(ymd, segBody, isPrefix, fallbackSt, fallbackEt) {
+    let body = String(segBody || '').trim();
+    let st = cleanHHMM(fallbackSt);
+    let et = cleanHHMM(fallbackEt);
+    const tm = body.match(/^\[(\d{1,2}:\d{2})\s*~\s*(\d{1,2}:\d{2})\]\s*/);
+    if (tm) {
+      st = cleanHHMM(tm[1]);
+      et = cleanHHMM(tm[2]);
+      body = body.slice(tm[0].length).trim();
+    }
+    if (st && (!et || timeToMins(et) <= timeToMins(st))) {
+      et = minsToTime(Math.min(1440, timeToMins(st) + 60));
+    }
+    if (!byDate[ymd]) {
+      byDate[ymd] = {
+        date: ymd,
+        detail: body || topic || '(진행 기록)',
+        topic: topic,
+        startTime: st || '',
+        endTime: st ? (et || '') : '',
+        isPrefixStep: Boolean(isPrefix)
+      };
+      orderedDates.push(ymd);
+    } else {
+      if (body) byDate[ymd].detail = (byDate[ymd].detail ? byDate[ymd].detail + ' / ' : '') + body;
+      if (!byDate[ymd].startTime && st) {
+        byDate[ymd].startTime = st;
+        byDate[ymd].endTime = et;
+      }
+      if (!isPrefix) byDate[ymd].isPrefixStep = false;
+    }
+  }
+
+  // If record's base m.date is distinct from all >> M/D steps (e.g. initial creation date or next scheduled work slot)
+  const hasBaseDateInMatches = matches.some(function (x) { return x.ymd === m.date; });
+  if (prefixText && m.date && !hasBaseDateInMatches) {
+    addStepSegment(m.date, prefixText, true, m.startTime, m.endTime);
+  }
+
+  for (let i = 0; i < matches.length; i++) {
+    const segStart = matches[i].endIndex;
+    const segEnd = (i + 1 < matches.length) ? matches[i + 1].index : raw.length;
+    const segText = raw.slice(segStart, segEnd).trim();
+    const useRowTime = (matches[i].ymd === m.date && !byDate[m.date]);
+    addStepSegment(
+      matches[i].ymd,
+      segText,
+      false,
+      useRowTime ? m.startTime : '',
+      useRowTime ? m.endTime : ''
+    );
+  }
+
+  if (orderedDates.length < 2) return null;
+
+  orderedDates.sort();
+  return orderedDates.map(function (ymd, idx) {
+    const stp = byDate[ymd];
+    stp.stepIndex = idx;
+    stp.totalSteps = orderedDates.length;
+    return stp;
+  });
+}
+
+function mutateMiscInlineStepInRecord(m, item, next) {
+  if (!m || !item) return null;
+  const origStepDate = item.stepDate || item.startDate;
+  let newDate = origStepDate;
+  if (next.date) newDate = next.date;
+  else if (typeof next.deltaDays === 'number' && next.deltaDays !== 0) {
+    newDate = addDays(origStepDate, next.deltaDays);
+  }
+
+  let newSt = item.startTime || '';
+  let newEt = item.endTime || '';
+  if (next.allDay) {
+    newSt = '';
+    newEt = '';
+  } else if (next.startTime !== undefined) {
+    newSt = cleanHHMM(next.startTime);
+    newEt = cleanHHMM(next.endTime);
+  }
+  if (newSt && (!newEt || timeToMins(newEt) <= timeToMins(newSt))) {
+    newEt = minsToTime(Math.min(1440, timeToMins(newSt) + 60));
+  }
+
+  if (item.isPrefixStep) {
+    m.date = newDate;
+    m.startTime = newSt;
+    m.endTime = newSt ? newEt : '';
+  } else {
+    let seenFirst = false;
+    const re = /(>>?)\s*((?:차주|금일|명일|내일)\s*)?((?:20\d{2}-\d{1,2}-\d{1,2})|(?:\d{1,2}\/\d{1,2}))(?![\/\d])(\s*\[\d{1,2}:\d{2}\s*~\s*\d{1,2}:\d{2}\])?(\s*)/g;
+    m.content = String(m.content || '').replace(re, function (fullMatch, arrows, relWord, dateTok, oldTimeBracket, trailingWs) {
+      const ymd = resolveMiscInlineDate(dateTok, m.date);
+      if (ymd !== origStepDate) return fullMatch;
+      const dt = parseYMD(newDate);
+      const dateOut = dateTok.indexOf('-') !== -1
+        ? newDate
+        : ((dt.getMonth() + 1) + '/' + dt.getDate());
+      const keepRel = (newDate === origStepDate && relWord) ? relWord : '';
+      let timeOut = '';
+      if (!seenFirst && newSt) {
+        timeOut = ' [' + newSt + '~' + newEt + ']';
+      }
+      seenFirst = true;
+      const wsAfter = trailingWs && trailingWs.indexOf('\n') !== -1 ? trailingWs : ' ';
+      return arrows + ' ' + keepRel + dateOut + timeOut + wsAfter;
+    });
+    if (origStepDate === m.date) {
+      m.startTime = newSt;
+      m.endTime = newSt ? newEt : '';
+    }
+  }
+  return {
+    newDate: newDate,
+    startTime: newSt,
+    endTime: newSt ? newEt : ''
+  };
 }
 
 function build10MinTimeOptions(curVal, isEnd) {
@@ -481,6 +679,7 @@ const SYNC_ENGINE = {
   inFlightCount: 0,
   noBatchSupport: false,  // true when backend < v5.5
   noSchedSupport: false,  // true when backend < v5.4
+  noLinkColSupport: false,// true when backend < v5.6
   drainWaiters: []
 };
 
@@ -580,7 +779,10 @@ function buildSaveTaskPayloadFromState(taskId, isNew) {
   const t = STATE.data.tasks.find(function (x) { return x.id === taskId; });
   if (!t) return null;
   const needV53Tag = SYNC_ENGINE.noSchedSupport && t.startTime;
-  const cleanMemo = stripTimeTag(t.memo || '');
+  const needLinkTag = SYNC_ENGINE.noLinkColSupport && t.prevId;
+  let memoOut = stripTimeTag(t.memo || '');
+  if (needV53Tag) memoOut = (memoOut + ' [⏰ ' + t.startTime + '~' + (t.endTime || t.startTime) + ']').trim();
+  if (needLinkTag) memoOut = (memoOut + ' [🔗 ' + t.prevId + ']').trim();
   return {
     id: isNew ? '' : t.id,
     projectId: t.projectId,
@@ -590,9 +792,10 @@ function buildSaveTaskPayloadFromState(taskId, isNew) {
     startDate: t.startDate,
     dueDate: t.dueDate || t.startDate,
     progress: t.progress,
-    memo: needV53Tag ? (cleanMemo + ' [⏰ ' + t.startTime + '~' + (t.endTime || t.startTime) + ']').trim() : cleanMemo,
+    memo: memoOut,
     startTime: t.startTime || '',
     endTime: t.startTime ? (t.endTime || '') : '',
+    prevId: t.prevId || '',
     fast: true
   };
 }
@@ -601,18 +804,30 @@ function buildSaveMiscPayloadFromState(miscId, isNew) {
   const m = STATE.data.miscList.find(function (x) { return x.id === miscId; });
   if (!m) return null;
   const needV53Tag = SYNC_ENGINE.noSchedSupport && m.startTime;
-  const cleanContent = stripTimeTag(m.content || '');
+  const needLinkTag = SYNC_ENGINE.noLinkColSupport && m.prevId;
+  let contentOut = stripTimeTag(m.content || '');
+  if (needV53Tag) contentOut = (contentOut + ' [⏰ ' + m.startTime + '~' + (m.endTime || m.startTime) + ']').trim();
+  if (needLinkTag) contentOut = (contentOut + ' [🔗 ' + m.prevId + ']').trim();
   return {
     id: isNew ? '' : m.id,
     date: m.date,
     category: m.category,
     status: m.status,
     owner: m.owner || '',
-    content: needV53Tag ? (cleanContent + ' [⏰ ' + m.startTime + '~' + (m.endTime || m.startTime) + ']').trim() : cleanContent,
+    content: contentOut,
     startTime: m.startTime || '',
     endTime: m.startTime ? (m.endTime || '') : '',
+    prevId: m.prevId || '',
     fast: true
   };
+}
+
+function remapPrevRef(val, tempId, realId) {
+  if (!val) return val;
+  if (val === tempId) return realId;
+  if (val === 'task:' + tempId) return 'task:' + realId;
+  if (val === 'misc:' + tempId) return 'misc:' + realId;
+  return val;
 }
 
 function remapTempIdInClientState(tempId, realId) {
@@ -622,8 +837,12 @@ function remapTempIdInClientState(tempId, realId) {
   (d.tasks || []).forEach(function (t) {
     if (t.id === tempId) t.id = realId;
     if (t.projectId === tempId) t.projectId = realId;
+    if (t.prevId) t.prevId = remapPrevRef(t.prevId, tempId, realId);
   });
-  (d.miscList || []).forEach(function (m) { if (m.id === tempId) m.id = realId; });
+  (d.miscList || []).forEach(function (m) {
+    if (m.id === tempId) m.id = realId;
+    if (m.prevId) m.prevId = remapPrevRef(m.prevId, tempId, realId);
+  });
   (d.logs || []).forEach(function (l) {
     if (l.id === tempId) l.id = realId;
     if (l.taskId === tempId) l.taskId = realId;
@@ -638,6 +857,7 @@ function remapTempIdInClientState(tempId, realId) {
       if (op.payload.taskId === tempId) op.payload.taskId = realId;
       if (op.payload.miscId === tempId) op.payload.miscId = realId;
       if (op.payload.projectId === tempId) op.payload.projectId = realId;
+      if (op.payload.prevId) op.payload.prevId = remapPrevRef(op.payload.prevId, tempId, realId);
     }
   });
   savePersistedQueue();
@@ -660,6 +880,7 @@ function updateSyncPillFromQueue() {
 function detectServerCapabilitiesFromData(data) {
   if (!data) return;
   const ver = String(data.apiVersion || '').trim();
+  SYNC_ENGINE.noLinkColSupport = !ver || ver < 'v5.6';
   if (!ver) {
     // v5.3 server: lacks batchMutate and updateSchedule
     SYNC_ENGINE.noBatchSupport = true;
@@ -1079,10 +1300,27 @@ function renderHome() {
       }
     });
     d.miscList.forEach(function (m) {
-      if (m.date === day) {
+      const inlineSteps = parseMiscInlineSteps(m);
+      if (inlineSteps) {
+        inlineSteps.forEach(function (stp) {
+          if (stp.date === day) {
+            const stepTitle = stp.topic ? (stp.topic + ' ▸ ' + firstLine(stp.detail)) : firstLine(stp.detail);
+            items.push({
+              kind: 'misc',
+              id: m.id,
+              stepDate: stp.date,
+              sortKey: stp.startTime || '99:10',
+              time: stp.startTime ? (stp.startTime + (stp.endTime ? '~' + stp.endTime : '')) : ('🔗 ' + (stp.stepIndex + 1) + '/' + stp.totalSteps),
+              title: '[' + m.category + '] ' + stepTitle,
+              status: m.status
+            });
+          }
+        });
+      } else if (m.date === day) {
         items.push({
           kind: 'misc',
           id: m.id,
+          stepDate: '',
           sortKey: m.startTime || '99:10',
           time: m.startTime ? (m.startTime + (m.endTime ? '~' + m.endTime : '')) : '잡무',
           title: '[' + m.category + '] ' + firstLine(m.content),
@@ -1123,7 +1361,7 @@ function renderHome() {
           '</div>';
         }
         if (it.kind === 'misc') {
-          return '<div class="agenda-row misc" onclick="openMiscModal(\'' + esc(it.id) + '\')">' +
+          return '<div class="agenda-row misc" onclick="openMiscModal(\'' + esc(it.id) + '\',null,\'' + esc(it.stepDate || '') + '\')">' +
             '<span class="agenda-time tabular">' + esc(it.time) + '</span>' +
             '<span class="agenda-text">🧰 ' + esc(it.title) + '</span>' +
             '<span class="pill ' + statusPillClass(it.status) + '">' + esc(it.status) + '</span>' +
@@ -1225,18 +1463,18 @@ function getCalPxPer10Min() {
   return STATE.calZoom === 'wide' ? 30 : (STATE.calZoom === 'compact' ? 15 : 22);
 }
 
-function getUnifiedCalItems() {
+function getUnifiedCalItems(ignoreFilters) {
   const d = STATE.data;
   if (!d) return [];
   const list = [];
 
-  if (STATE.calSources.task) {
+  if (ignoreFilters || STATE.calSources.task) {
     d.tasks.forEach(function (t) {
       const sDate = t.startDate || t.dueDate;
       const eDate = t.dueDate || t.startDate || sDate;
       if (!sDate) return;
       const isDone = t.status === '완료';
-      if (STATE.calHideDone && isDone) return;
+      if (!ignoreFilters && STATE.calHideDone && isDone) return;
       const isDelay = !isDone && t.delayStatus === '지연';
       const st = cleanHHMM(t.startTime);
       let et = cleanHHMM(t.endTime);
@@ -1248,6 +1486,8 @@ function getUnifiedCalItems() {
       }
       list.push({
         uid: 'task:' + t.id,
+        baseUid: 'task:' + t.id,
+        baseId: t.id,
         kind: 'task',
         id: t.id,
         startDate: sDate,
@@ -1265,50 +1505,109 @@ function getUnifiedCalItems() {
         status: isDelay ? '지연' : t.status,
         isDone: isDone,
         tone: isDone ? 'tone-task-done' : (isDelay ? 'tone-task-delay' : 'tone-task'),
+        prevRaw: t.prevId || '',
         raw: t
       });
     });
   }
 
-  if (STATE.calSources.misc) {
+  if (ignoreFilters || STATE.calSources.misc) {
     d.miscList.forEach(function (m) {
       if (!m.date) return;
       const isDone = m.status === '완료';
-      if (STATE.calHideDone && isDone) return;
-      const st = cleanHHMM(m.startTime);
-      let et = cleanHHMM(m.endTime);
-      let sMin = timeToMins(st);
-      let eMin = timeToMins(et);
-      if (sMin !== null && (eMin === null || eMin <= sMin)) {
-        eMin = Math.min(1440, sMin + 60);
-        et = minsToTime(eMin);
+      if (!ignoreFilters && STATE.calHideDone && isDone) return;
+      const tone = isDone ? 'tone-misc-done' : (m.status === '부품대기' ? 'tone-misc-wait' : 'tone-misc');
+      const subStr = m.category + (m.owner ? ' · ' + m.owner : '') + ' (' + m.status + ')';
+      const inlineSteps = parseMiscInlineSteps(m);
+
+      if (inlineSteps && inlineSteps.length >= 2) {
+        inlineSteps.forEach(function (stp, idx) {
+          const st = cleanHHMM(stp.startTime);
+          let et = cleanHHMM(stp.endTime);
+          let sMin = timeToMins(st);
+          let eMin = timeToMins(et);
+          if (sMin !== null && (eMin === null || eMin <= sMin)) {
+            eMin = Math.min(1440, sMin + 60);
+            et = minsToTime(eMin);
+          }
+          const detailLine = firstLine(stp.detail) || '(진행 기록)';
+          const shortTitle = stp.topic ? (stp.topic + ' ▸ ' + detailLine) : detailLine;
+          const stepUid = 'misc:' + m.id + '@' + stp.date;
+          const prevStepUid = idx === 0
+            ? (m.prevId || '')
+            : ('misc:' + m.id + '@' + inlineSteps[idx - 1].date);
+
+          list.push({
+            uid: stepUid,
+            baseUid: 'misc:' + m.id,
+            baseId: m.id,
+            kind: 'misc',
+            id: m.id,
+            isInlineStep: true,
+            isPrefixStep: Boolean(stp.isPrefixStep),
+            stepDate: stp.date,
+            stepIndex: idx,
+            stepDetail: stp.detail,
+            stepTopic: stp.topic || '',
+            startDate: stp.date,
+            endDate: stp.date,
+            startTime: sMin !== null ? st : '',
+            endTime: sMin !== null ? et : '',
+            startMins: sMin,
+            endMins: sMin !== null ? eMin : null,
+            isTimed: sMin !== null,
+            icon: '🧰',
+            badge: m.category,
+            title: '[' + m.category + '] ' + shortTitle,
+            shortTitle: shortTitle,
+            sub: subStr,
+            status: m.status,
+            isDone: isDone,
+            tone: tone,
+            prevRaw: prevStepUid,
+            raw: m
+          });
+        });
+      } else {
+        const st = cleanHHMM(m.startTime);
+        let et = cleanHHMM(m.endTime);
+        let sMin = timeToMins(st);
+        let eMin = timeToMins(et);
+        if (sMin !== null && (eMin === null || eMin <= sMin)) {
+          eMin = Math.min(1440, sMin + 60);
+          et = minsToTime(eMin);
+        }
+        const line1 = firstLine(m.content) || '(내용 없음)';
+        list.push({
+          uid: 'misc:' + m.id,
+          baseUid: 'misc:' + m.id,
+          baseId: m.id,
+          kind: 'misc',
+          id: m.id,
+          isInlineStep: false,
+          startDate: m.date,
+          endDate: m.date,
+          startTime: sMin !== null ? st : '',
+          endTime: sMin !== null ? et : '',
+          startMins: sMin,
+          endMins: sMin !== null ? eMin : null,
+          isTimed: sMin !== null,
+          icon: '🧰',
+          badge: m.category,
+          title: '[' + m.category + '] ' + line1,
+          shortTitle: line1,
+          sub: subStr,
+          status: m.status,
+          isDone: isDone,
+          tone: tone,
+          prevRaw: m.prevId || '',
+          raw: m
+        });
       }
-      const line1 = firstLine(m.content) || '(내용 없음)';
-      list.push({
-        uid: 'misc:' + m.id,
-        kind: 'misc',
-        id: m.id,
-        startDate: m.date,
-        endDate: m.date,
-        startTime: sMin !== null ? st : '',
-        endTime: sMin !== null ? et : '',
-        startMins: sMin,
-        endMins: sMin !== null ? eMin : null,
-        isTimed: sMin !== null,
-        icon: '🧰',
-        badge: m.category,
-        title: '[' + m.category + '] ' + line1,
-        shortTitle: line1,
-        sub: m.category + (m.owner ? ' · ' + m.owner : '') + ' (' + m.status + ')',
-        status: m.status,
-        isDone: isDone,
-        tone: isDone ? 'tone-misc-done' : (m.status === '부품대기' ? 'tone-misc-wait' : 'tone-misc'),
-        raw: m
-      });
     });
   }
 
-  if (STATE.calSources.gcal) {
+  if (ignoreFilters || STATE.calSources.gcal) {
     d.gcalEvents.forEach(function (ev) {
       if (!ev.date) return;
       const st = cleanHHMM(ev.startTime);
@@ -1321,6 +1620,8 @@ function getUnifiedCalItems() {
       }
       list.push({
         uid: 'gcal:' + ev.id,
+        baseUid: 'gcal:' + ev.id,
+        baseId: ev.id,
         kind: 'gcal',
         id: ev.id,
         startDate: ev.date,
@@ -1338,12 +1639,125 @@ function getUnifiedCalItems() {
         status: '일정',
         isDone: false,
         tone: 'tone-gcal',
+        prevRaw: '',
         raw: ev
       });
     });
   }
 
+  annotateCalendarChains(list, !ignoreFilters);
   return list;
+}
+
+function annotateCalendarChains(list, saveActiveEdges) {
+  const byUid = {};
+  const lastByBaseUid = {};
+  const byBareId = {};
+
+  list.forEach(function (it) {
+    byUid[it.uid] = it;
+    if (!lastByBaseUid[it.baseUid] || it.startDate >= lastByBaseUid[it.baseUid].startDate) {
+      lastByBaseUid[it.baseUid] = it;
+    }
+    byBareId[it.baseId] = lastByBaseUid[it.baseUid];
+  });
+
+  function resolvePrevUid(ref, selfItem) {
+    const r = String(ref || '').trim();
+    if (!r) return '';
+    if (byUid[r] && r !== selfItem.uid) return r;
+    if (lastByBaseUid[r] && r !== selfItem.baseUid && lastByBaseUid[r].uid !== selfItem.uid) {
+      return lastByBaseUid[r].uid;
+    }
+    if (byBareId[r] && r !== selfItem.baseId && byBareId[r].uid !== selfItem.uid) {
+      return byBareId[r].uid;
+    }
+    return '';
+  }
+
+  const candPrev = {};
+  list.forEach(function (it) {
+    candPrev[it.uid] = resolvePrevUid(it.prevRaw, it);
+  });
+
+  const adj = {};
+  const edges = [];
+  list.forEach(function (it) { adj[it.uid] = []; });
+
+  list.forEach(function (it) {
+    const pUid = candPrev[it.uid];
+    if (!pUid || !byUid[pUid]) return;
+    // Cycle guard
+    let cur = pUid;
+    let safe = true;
+    let hops = 0;
+    while (cur && hops <= list.length + 1) {
+      if (cur === it.uid) { safe = false; break; }
+      cur = candPrev[cur];
+      hops++;
+    }
+    if (!safe) return;
+    it.resolvedPrevUid = pUid;
+    adj[pUid].push(it.uid);
+    adj[it.uid].push(pUid);
+    edges.push({ fromUid: pUid, toUid: it.uid });
+  });
+
+  const visited = {};
+  let chainCount = 0;
+
+  list.forEach(function (startIt) {
+    if (visited[startIt.uid]) return;
+    const comp = [];
+    const q = [startIt.uid];
+    visited[startIt.uid] = true;
+    while (q.length) {
+      const u = q.shift();
+      comp.push(byUid[u]);
+      (adj[u] || []).forEach(function (nb) {
+        if (!visited[nb]) {
+          visited[nb] = true;
+          q.push(nb);
+        }
+      });
+    }
+    if (comp.length < 2) return;
+
+    chainCount += 1;
+    comp.sort(function (a, b) {
+      if (a.startDate !== b.startDate) return a.startDate.localeCompare(b.startDate);
+      const am = a.isTimed ? a.startMins : -1;
+      const bm = b.isTimed ? b.startMins : -1;
+      if (am !== bm) return am - bm;
+      if (b.resolvedPrevUid === a.uid) return -1;
+      if (a.resolvedPrevUid === b.uid) return 1;
+      return a.uid.localeCompare(b.uid);
+    });
+
+    const cid = 'chain-' + comp[0].uid.replace(/[^A-Za-z0-9_-]/g, '_');
+    comp.forEach(function (member, idx) {
+      member.chainId = cid;
+      member.chainStep = idx + 1;
+      member.chainTotal = comp.length;
+      member.prevChainItem = idx > 0 ? comp[idx - 1] : null;
+      member.nextChainItem = idx + 1 < comp.length ? comp[idx + 1] : null;
+      member.chainMembers = comp;
+    });
+  });
+
+  edges.forEach(function (e) {
+    const f = byUid[e.fromUid];
+    const t = byUid[e.toUid];
+    e.chainId = (f && f.chainId) || (t && t.chainId) || '';
+    e.fromItem = f;
+    e.toItem = t;
+  });
+
+  if (saveActiveEdges) {
+    STATE._calActiveEdges = edges;
+    STATE._calChainCount = chainCount;
+  }
+  return edges;
 }
 
 function getItemsForDay(allItems, ymd) {
@@ -1449,6 +1863,113 @@ function toggleCalSource(srcKey) {
   render(true);
 }
 
+function toggleCalShowAllArrows() {
+  STATE.calShowAllArrows = !STATE.calShowAllArrows;
+  render(true);
+}
+
+function toggleCalLinkMode(forceOff) {
+  if (forceOff === true) {
+    STATE.calLinkMode = false;
+  } else {
+    STATE.calLinkMode = !STATE.calLinkMode;
+  }
+  STATE.calLinkSourceUid = '';
+  render(true);
+}
+
+function resetCalLinkSource() {
+  STATE.calLinkSourceUid = '';
+  render(true);
+}
+
+function handleCalLinkModeClick(uid) {
+  const clicked = findCalItemByUid(uid);
+  if (!clicked || clicked.kind === 'gcal') {
+    showToast('프로젝트 세부작업(📌) 또는 잡무·구매(🧰) 일정만 화살표로 연결할 수 있습니다.', 'err');
+    return;
+  }
+
+  if (!STATE.calLinkSourceUid) {
+    STATE.calLinkSourceUid = clicked.uid;
+    render(true);
+    return;
+  }
+
+  if (STATE.calLinkSourceUid === clicked.uid) {
+    STATE.calLinkSourceUid = '';
+    render(true);
+    return;
+  }
+
+  const src = findCalItemByUid(STATE.calLinkSourceUid);
+  if (!src) {
+    STATE.calLinkSourceUid = clicked.uid;
+    render(true);
+    return;
+  }
+
+  if (src.baseUid === clicked.baseUid) {
+    showToast('같은 잡무 내의 >> 날짜 단계들은 이미 자동으로 화살표 연결되어 있습니다.');
+    STATE.calLinkSourceUid = '';
+    render(true);
+    return;
+  }
+
+  const srcRef = src.baseUid; // e.g. 'task:TASK-015' or 'misc:MISC-021'
+  let targetEntity = null;
+  if (clicked.kind === 'task') {
+    targetEntity = STATE.data.tasks.find(function (x) { return x.id === clicked.baseId; });
+  } else if (clicked.kind === 'misc') {
+    targetEntity = STATE.data.miscList.find(function (x) { return x.id === clicked.baseId; });
+  }
+  if (!targetEntity) return;
+
+  // Toggle unlink if already connected from src
+  if (targetEntity.prevId === srcRef || targetEntity.prevId === src.baseId) {
+    targetEntity.prevId = '';
+    STATE.calLinkSourceUid = '';
+    STATE.calLinkMode = false;
+    commitLocalOptimisticRender();
+    if (clicked.kind === 'task') {
+      enqueueSyncOp('task:' + targetEntity.id, 'saveTask', buildSaveTaskPayloadFromState(targetEntity.id, false));
+    } else {
+      enqueueSyncOp('misc:' + targetEntity.id, 'saveMisc', buildSaveMiscPayloadFromState(targetEntity.id, false));
+    }
+    showToast('🔗 두 일정 간의 화살표 연결을 해제했습니다.');
+    return;
+  }
+
+  // Prevent immediate 2-node reverse loop
+  let srcEntity = null;
+  if (src.kind === 'task') {
+    srcEntity = STATE.data.tasks.find(function (x) { return x.id === src.baseId; });
+  } else if (src.kind === 'misc') {
+    srcEntity = STATE.data.miscList.find(function (x) { return x.id === src.baseId; });
+  }
+  if (srcEntity && (srcEntity.prevId === clicked.baseUid || srcEntity.prevId === clicked.baseId)) {
+    srcEntity.prevId = '';
+    if (src.kind === 'task') {
+      enqueueSyncOp('task:' + srcEntity.id, 'saveTask', buildSaveTaskPayloadFromState(srcEntity.id, false));
+    } else {
+      enqueueSyncOp('misc:' + srcEntity.id, 'saveMisc', buildSaveMiscPayloadFromState(srcEntity.id, false));
+    }
+  }
+
+  targetEntity.prevId = srcRef;
+  STATE.calShowAllArrows = true;
+  STATE.calLinkSourceUid = '';
+  STATE.calLinkMode = false;
+
+  commitLocalOptimisticRender();
+  if (clicked.kind === 'task') {
+    enqueueSyncOp('task:' + targetEntity.id, 'saveTask', buildSaveTaskPayloadFromState(targetEntity.id, false));
+  } else {
+    enqueueSyncOp('misc:' + targetEntity.id, 'saveMisc', buildSaveMiscPayloadFromState(targetEntity.id, false));
+  }
+  showToast('🏹 화살표 연결 완료! (' + shortMD(src.startDate) + ' ➔ ' + shortMD(clicked.startDate) + ')');
+}
+
 function getWeekDaysSunToSat(ymd) {
   const d = parseYMD(ymd) || new Date();
   const sun = addDays(toYMD(d), -d.getDay());
@@ -1461,7 +1982,8 @@ function renderCalendar() {
   const d = STATE.data;
   const curYMD = STATE.calDate || d.today;
   const curObj = parseYMD(curYMD) || new Date();
-  const allItems = getUnifiedCalItems();
+  const allItems = getUnifiedCalItems(false);
+  const chainCnt = STATE._calChainCount || 0;
 
   let periodTitle = '';
   if (STATE.calView === 'month') {
@@ -1474,10 +1996,10 @@ function renderCalendar() {
   }
 
   const tipText = STATE.calView === 'month'
-    ? '🖱️ <strong>마우스 드래그:</strong> 일정을 원하는 날짜 칸으로 끌어 놓으면 즉시 이동됩니다. (날짜 숫자 클릭 → 10분 단위 일간 시간표)'
+    ? '🖱️ <strong>드래그 &amp; 화살표 체인:</strong> 일정을 끌어 날짜 이동 · <strong>🔗 배지 일정에 마우스를 올리면 연속 진행 화살표</strong>가 표시됩니다.'
     : (STATE.calView === 'week'
-      ? '🖱️ <strong>주간 드래그:</strong> 요일·시간(10분 단위) 이동, 상·하단 모서리 드래그로 시간 조절, 상단 [종일] 칸과 시간표 간 드래그 전환이 가능합니다.'
-      : '🖱️ <strong>10분 단위 정밀 편집:</strong> 일정 블록 이동, <strong>상·하단 핸들 드래그로 시작~종료 시간(10분 단위) 조절</strong>, 빈 시간대 드래그로 새 일정 추가!');
+      ? '🖱️ <strong>주간 드래그 &amp; 화살표:</strong> 요일·시간(10분 단위) 이동, 상·하단 시간 조절, 연속 일정 화살표 흐름 확인이 가능합니다.'
+      : '🖱️ <strong>10분 단위 정밀 편집:</strong> 일정 블록 이동, <strong>상·하단 핸들로 시작~종료(10분 단위) 조절</strong>, 빈 시간대 드래그로 새 일정 추가!');
 
   const zoomControls = (STATE.calView === 'day' || STATE.calView === 'week')
     ? '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">' +
@@ -1494,9 +2016,28 @@ function renderCalendar() {
         '<button type="button" class="btn btn-xs" onclick="runPushWbs()">📤 WBS→캘린더</button>' +
       '</div>';
 
+  let linkBannerHtml = '';
+  if (STATE.calLinkMode) {
+    const srcItem = STATE.calLinkSourceUid ? findCalItemByUid(STATE.calLinkSourceUid) : null;
+    linkBannerHtml = '<div class="cal-link-banner">' +
+      (srcItem
+        ? '<div>🔗 <strong>선행 선택됨:</strong> [' + esc(shortMD(srcItem.startDate) + ' · ' + srcItem.shortTitle) + '] ➔ 이어질 <strong>후속(다음) 일정</strong>을 클릭하세요! <span style="font-weight:500;font-size:11.5px;">(이미 연결된 후속 일정을 클릭하면 해제)</span></div>' +
+          '<div style="display:flex;gap:6px;">' +
+            '<button type="button" class="btn btn-xs" onclick="resetCalLinkSource()">다시 선택</button>' +
+            '<button type="button" class="btn btn-xs btn-primary" onclick="toggleCalLinkMode(true)">연결 종료</button>' +
+          '</div>'
+        : '<div>🔗 <strong>일정 화살표 연결 모드:</strong> ① 먼저 <strong>선행(이전) 일정</strong>을 클릭한 뒤, ② 이어질 <strong>후속(다음) 일정</strong>을 클릭하세요.</div>' +
+          '<button type="button" class="btn btn-xs" onclick="toggleCalLinkMode(true)">취소 / 닫기</button>') +
+    '</div>';
+  }
+
   const bodyHtml = STATE.calView === 'month'
     ? renderCalendarMonth(curObj, allItems)
     : renderCalendarTimeGrid(STATE.calView === 'week' ? getWeekDaysSunToSat(curYMD) : [curYMD], allItems);
+
+  const arrowBtnLabel = STATE.calShowAllArrows
+    ? ('🏹 화살표 보기 ON' + (chainCnt ? ' (' + chainCnt + ')' : ''))
+    : ('🏹 화살표 보기' + (chainCnt ? ' (' + chainCnt + ')' : ''));
 
   return '' +
     '<div class="cal-toolbar">' +
@@ -1519,9 +2060,12 @@ function renderCalendar() {
         '<button type="button" class="cal-src-chip ' + (STATE.calSources.misc ? 'on-misc' : '') + '" onclick="toggleCalSource(\'misc\')">🧰 잡무·구매기록</button>' +
         '<button type="button" class="cal-src-chip ' + (STATE.calSources.gcal ? 'on-gcal' : '') + '" onclick="toggleCalSource(\'gcal\')">📅 구글캘린더</button>' +
         '<button type="button" class="cal-src-chip ' + (STATE.calHideDone ? 'on-filter' : '') + '" onclick="STATE.calHideDone=!STATE.calHideDone;render(true)">' + (STATE.calHideDone ? '✓ 미완료만 표시중' : '완료 포함 전체') + '</button>' +
+        '<button type="button" id="btnCalToggleArrows" class="cal-src-chip ' + (STATE.calShowAllArrows ? 'on-task' : '') + '" onclick="toggleCalShowAllArrows()" title="연속 일정 간의 흐름 화살표를 항상 표시하거나 호버 시에만 표시합니다">' + esc(arrowBtnLabel) + '</button>' +
+        '<button type="button" id="btnCalLinkMode" class="cal-src-chip ' + (STATE.calLinkMode ? 'on-filter' : '') + '" onclick="toggleCalLinkMode()" title="두 일정을 클릭하여 선행 ➔ 후속 화살표로 연결합니다">' + (STATE.calLinkMode ? '🔗 연결 모드중' : '🔗 일정 연결') + '</button>' +
       '</div>' +
       '<button type="button" class="btn btn-sm btn-primary" onclick="openQuickCalCreateModal(\'' + esc(curYMD) + '\', \'\', \'\')">+ 일정 추가</button>' +
     '</div>' +
+    linkBannerHtml +
     '<div class="cal-tip-strip">' +
       '<span>' + tipText + '</span>' +
       zoomControls +
@@ -1529,20 +2073,42 @@ function renderCalendar() {
     bodyHtml;
 }
 
+function renderDayChainNavPills(it, onDate) {
+  if (STATE.calView !== 'day' || !it.chainTotal || it.chainTotal < 2) return '';
+  let out = '';
+  if (it.prevChainItem && it.prevChainItem.startDate !== onDate) {
+    out += '<span class="cal-day-chain-nav tabular" data-jump-cal-date="' + esc(it.prevChainItem.startDate) + '" title="이전 연결 일정(' + esc(it.prevChainItem.startDate) + ')으로 이동">◀ ' + esc(shortMD(it.prevChainItem.startDate)) + '</span>';
+  }
+  if (it.nextChainItem && it.nextChainItem.startDate !== onDate) {
+    out += '<span class="cal-day-chain-nav tabular" data-jump-cal-date="' + esc(it.nextChainItem.startDate) + '" title="다음 연결 일정(' + esc(it.nextChainItem.startDate) + ')으로 이동">' + esc(shortMD(it.nextChainItem.startDate)) + ' ▶</span>';
+  }
+  return out;
+}
+
 function renderCalChipHtml(it, onDate) {
   const multiSpan = it.startDate !== it.endDate;
   const timeBadge = it.isTimed
     ? '<span class="cal-chip-time tabular">' + esc(it.startTime + (it.endTime ? '~' + it.endTime : '')) + '</span>'
     : (multiSpan ? '<span class="cal-chip-time tabular">' + esc(shortMD(it.startDate) + '~' + shortMD(it.endDate)) + '</span>' : '');
+  const chainBadge = (it.chainTotal && it.chainTotal >= 2)
+    ? '<span class="cal-chain-pill tabular">🔗 ' + it.chainStep + '/' + it.chainTotal + '</span>'
+    : '';
+  const dayNav = renderDayChainNavPills(it, onDate);
+  const extraCls =
+    (STATE.calLinkMode && STATE.calLinkSourceUid === it.uid ? ' cal-link-src' : '') +
+    (STATE.calHoverChainId && it.chainId === STATE.calHoverChainId ? ' cal-chain-focus' : '');
 
-  return '<div class="cal-chip ' + it.tone + '" ' +
+  return '<div class="cal-chip ' + it.tone + extraCls + '" ' +
     'data-cal-chip-uid="' + esc(it.uid) + '" ' +
     'data-cal-on-date="' + esc(onDate) + '" ' +
-    'title="' + esc(it.icon + ' ' + it.title + (it.isTimed ? ' (' + it.startTime + '~' + it.endTime + ')' : '') + ' — 드래그하여 이동 / 클릭하여 상세·수정') + '">' +
+    (it.chainId ? 'data-chain-id="' + esc(it.chainId) + '" ' : '') +
+    'title="' + esc(it.icon + ' ' + it.title + (it.isTimed ? ' (' + it.startTime + '~' + it.endTime + ')' : '') + (it.chainTotal >= 2 ? ' [연속 ' + it.chainStep + '/' + it.chainTotal + '단계]' : '') + ' — 드래그하여 이동 / 클릭하여 상세·수정') + '">' +
       '<span class="cal-chip-grip" aria-hidden="true">⋮⋮</span>' +
       '<span>' + it.icon + '</span>' +
+      chainBadge +
       timeBadge +
       '<span class="cal-chip-txt">' + esc(it.kind === 'task' ? '[' + it.badge + '] ' + it.shortTitle : it.shortTitle) + '</span>' +
+      dayNav +
     '</div>';
 }
 
@@ -1584,11 +2150,16 @@ function renderCalendarMonth(curObj, allItems) {
     );
   }
 
+  const stageCls = 'cal-month-inner' +
+    (STATE.calLinkMode ? ' cal-link-mode' : '') +
+    (STATE.calHoverChainId ? ' cal-has-focus' : '');
+
   return '' +
     '<div class="cal-month-scroll">' +
-      '<div class="cal-month-inner">' +
+      '<div class="' + stageCls + '" id="calArrowStage">' +
         '<div class="cal-dow-row">' + dows + '</div>' +
         '<div class="cal-month-grid">' + cells.join('') + '</div>' +
+        '<svg class="cal-arrow-svg" id="calArrowSvg" aria-hidden="true"></svg>' +
       '</div>' +
     '</div>';
 }
@@ -1668,18 +2239,26 @@ function renderCalendarTimeGrid(daysList, allItems) {
       const colW = 100 / entry.totalCols;
       const leftPct = entry.colIdx * colW;
       const isCompact = heightPx < 38;
+      const chainBadge = (it.chainTotal && it.chainTotal >= 2)
+        ? ' <span class="cal-chain-pill tabular">🔗 ' + it.chainStep + '/' + it.chainTotal + '</span>'
+        : '';
+      const dayNav = renderDayChainNavPills(it, ymd);
+      const extraCls =
+        (STATE.calLinkMode && STATE.calLinkSourceUid === it.uid ? ' cal-link-src' : '') +
+        (STATE.calHoverChainId && it.chainId === STATE.calHoverChainId ? ' cal-chain-focus' : '');
 
-      return '<div class="cal-ev-block ' + it.tone + (isCompact ? ' compact' : '') + '" ' +
+      return '<div class="cal-ev-block ' + it.tone + (isCompact ? ' compact' : '') + extraCls + '" ' +
         'data-cal-block-uid="' + esc(it.uid) + '" ' +
         'data-cal-on-date="' + esc(ymd) + '" ' +
+        (it.chainId ? 'data-chain-id="' + esc(it.chainId) + '" ' : '') +
         'data-start-mins="' + it.startMins + '" ' +
         'data-end-mins="' + it.endMins + '" ' +
         'style="top:' + topPx + 'px;height:' + heightPx + 'px;left:calc(' + leftPct.toFixed(2) + '% + 2px);width:calc(' + colW.toFixed(2) + '% - 5px);" ' +
         'title="' + esc(it.icon + ' ' + it.title + ' (' + it.startTime + '~' + it.endTime + ', ' + formatDurationKr(durMins) + ')') + '">' +
           '<div class="cal-rz-handle top" data-rz-dir="top" title="상단 드래그: 시작시간 10분 단위 조절"><span class="cal-rz-bar"></span></div>' +
           '<div class="cal-ev-head tabular">' +
-            '<span>' + it.icon + ' <span class="js-ev-time">' + esc(it.startTime + ' ~ ' + it.endTime) + '</span></span>' +
-            (!isCompact ? '<span style="opacity:0.75;">' + esc(formatDurationKr(durMins)) + '</span>' : '') +
+            '<span>' + it.icon + ' <span class="js-ev-time">' + esc(it.startTime + ' ~ ' + it.endTime) + '</span>' + chainBadge + '</span>' +
+            '<span style="display:inline-flex;gap:4px;align-items:center;">' + dayNav + (!isCompact ? '<span style="opacity:0.75;">' + esc(formatDurationKr(durMins)) + '</span>' : '') + '</span>' +
           '</div>' +
           '<div class="cal-ev-title">' + esc(it.title) + '</div>' +
           (!isCompact && heightPx >= 62 && it.sub ? '<div class="cal-ev-sub">' + esc(it.sub) + '</div>' : '') +
@@ -1696,10 +2275,14 @@ function renderCalendarTimeGrid(daysList, allItems) {
       '</div>';
   }).join('');
 
+  const stageCls = 'cal-tg-inner ' + (isDay ? 'is-day' : 'is-week') +
+    (STATE.calLinkMode ? ' cal-link-mode' : '') +
+    (STATE.calHoverChainId ? ' cal-has-focus' : '');
+
   return '' +
     '<div class="cal-tg-shell">' +
       '<div class="cal-tg-xscroll">' +
-        '<div class="cal-tg-inner ' + (isDay ? 'is-day' : 'is-week') + '">' +
+        '<div class="' + stageCls + '" id="calArrowStage">' +
           '<div class="cal-tg-head">' +
             '<div class="cal-axis-gutter">시간<br>(10분)</div>' +
             '<div class="cal-tg-cols-hdr" style="grid-template-columns:' + colTemplate + ';">' + colHeadersHtml + '</div>' +
@@ -1714,34 +2297,242 @@ function renderCalendarTimeGrid(daysList, allItems) {
               '<div class="cal-days-canvas" style="grid-template-columns:' + colTemplate + ';height:' + totalHeight + 'px;">' + dayTracksHtml + '</div>' +
             '</div>' +
           '</div>' +
+          '<svg class="cal-arrow-svg" id="calArrowSvg" aria-hidden="true"></svg>' +
         '</div>' +
       '</div>' +
     '</div>';
 }
 
+let CAL_ARROW_RAF = null;
+function scheduleDrawCalendarArrows() {
+  if (CAL_ARROW_RAF) return;
+  CAL_ARROW_RAF = requestAnimationFrame(function () {
+    CAL_ARROW_RAF = null;
+    drawCalendarArrows();
+  });
+}
+
+function setHoveredChainId(chainId) {
+  const nextId = chainId || '';
+  if (STATE.calHoverChainId === nextId) return;
+  STATE.calHoverChainId = nextId;
+  const stage = document.getElementById('calArrowStage');
+  if (stage) {
+    stage.classList.toggle('cal-has-focus', Boolean(nextId));
+    stage.querySelectorAll('[data-chain-id]').forEach(function (el) {
+      el.classList.toggle('cal-chain-focus', Boolean(nextId) && el.getAttribute('data-chain-id') === nextId);
+    });
+  }
+  drawCalendarArrows();
+}
+
+function computeCalArrowPath(fromR, toR, stageR) {
+  const fLeft = fromR.left - stageR.left;
+  const fRight = fromR.right - stageR.left;
+  const fTop = fromR.top - stageR.top;
+  const fBot = fromR.bottom - stageR.top;
+  const fxC = fLeft + fromR.width / 2;
+  const fyC = fTop + fromR.height / 2;
+
+  const tLeft = toR.left - stageR.left;
+  const tRight = toR.right - stageR.left;
+  const tTop = toR.top - stageR.top;
+  const tBot = toR.bottom - stageR.top;
+  const txC = tLeft + toR.width / 2;
+  const tyC = tTop + toR.height / 2;
+
+  // Case 1: Same column / same day stacked vertically
+  if (Math.abs(txC - fxC) < 26) {
+    if (tTop >= fBot - 4) {
+      const x1 = fxC, y1 = fBot - 1;
+      const x2 = txC, y2 = tTop + 1;
+      if (y2 - y1 < 18) {
+        const sx = Math.max(fRight, tRight) + 16;
+        return 'M ' + (fRight - 2).toFixed(1) + ' ' + fyC.toFixed(1) +
+               ' C ' + sx.toFixed(1) + ' ' + fyC.toFixed(1) + ', ' +
+                       sx.toFixed(1) + ' ' + tyC.toFixed(1) + ', ' +
+                       (tRight - 1).toFixed(1) + ' ' + tyC.toFixed(1);
+      }
+      const dy = Math.max(18, (y2 - y1) * 0.45);
+      return 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
+             ' C ' + x1.toFixed(1) + ' ' + (y1 + dy).toFixed(1) + ', ' +
+                     x2.toFixed(1) + ' ' + (y2 - dy).toFixed(1) + ', ' +
+                     x2.toFixed(1) + ' ' + y2.toFixed(1);
+    }
+    const sxUp = Math.max(fRight, tRight) + 16;
+    return 'M ' + (fRight - 2).toFixed(1) + ' ' + fyC.toFixed(1) +
+           ' C ' + sxUp.toFixed(1) + ' ' + fyC.toFixed(1) + ', ' +
+                   sxUp.toFixed(1) + ' ' + tyC.toFixed(1) + ', ' +
+                   (tRight - 1).toFixed(1) + ' ' + tyC.toFixed(1);
+  }
+
+  // Case 2: Same week row moving right (adjacent or skipping days)
+  if (txC > fxC && Math.abs(tyC - fyC) < 34) {
+    const gap = tLeft - fRight;
+    const isAdjacent = (txC - fxC) < Math.max(fromR.width, toR.width) * 1.45;
+    if (isAdjacent && gap >= -4) {
+      const x1 = fRight - 3, y1 = fyC;
+      const x2 = tLeft + 2, y2 = tyC;
+      const mx = (x1 + x2) / 2;
+      const my = Math.min(y1, y2) - 11;
+      return 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
+             ' Q ' + mx.toFixed(1) + ' ' + my.toFixed(1) + ', ' +
+                     x2.toFixed(1) + ' ' + y2.toFixed(1);
+    }
+    // Arch cleanly above intermediate day chips
+    const x1 = fxC + Math.min(24, fromR.width * 0.18), y1 = fTop + 2;
+    const x2 = txC - Math.min(24, toR.width * 0.18), y2 = tTop + 2;
+    const archY = Math.min(y1, y2) - 22;
+    return 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
+           ' C ' + x1.toFixed(1) + ' ' + archY.toFixed(1) + ', ' +
+                   x2.toFixed(1) + ' ' + archY.toFixed(1) + ', ' +
+                   x2.toFixed(1) + ' ' + y2.toFixed(1);
+  }
+
+  // Case 3: Target is to the right on a different vertical level (e.g. Week time grid)
+  if (txC > fxC && tLeft >= fRight - 6) {
+    const x1 = fRight - 2, y1 = fyC;
+    const x2 = tLeft + 2, y2 = tyC;
+    const dx = Math.max(24, (x2 - x1) * 0.48);
+    return 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
+           ' C ' + (x1 + dx).toFixed(1) + ' ' + y1.toFixed(1) + ', ' +
+                   (x2 - dx).toFixed(1) + ' ' + y2.toFixed(1) + ', ' +
+                   x2.toFixed(1) + ' ' + y2.toFixed(1);
+  }
+
+  // Case 4: Next week row wrap (e.g. Fri 12/11 on row 2 -> Mon 12/14 on row 3)
+  if (tyC >= fyC) {
+    const x1 = fxC, y1 = fBot - 1;
+    const x2 = txC, y2 = tTop + 1;
+    const dy = Math.max(26, Math.abs(y2 - y1) * 0.48);
+    return 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
+           ' C ' + x1.toFixed(1) + ' ' + (y1 + dy).toFixed(1) + ', ' +
+                   x2.toFixed(1) + ' ' + (y2 - dy).toFixed(1) + ', ' +
+                   x2.toFixed(1) + ' ' + y2.toFixed(1);
+  }
+
+  // Fallback curve
+  const x1 = fLeft + 2, y1 = fyC;
+  const x2 = tRight - 2, y2 = tyC;
+  const dx = Math.max(26, Math.abs(x1 - x2) * 0.42);
+  return 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
+         ' C ' + (x1 - dx).toFixed(1) + ' ' + y1.toFixed(1) + ', ' +
+                 (x2 + dx).toFixed(1) + ' ' + y2.toFixed(1) + ', ' +
+                 x2.toFixed(1) + ' ' + y2.toFixed(1);
+}
+
+function drawCalendarArrows() {
+  const stage = document.getElementById('calArrowStage');
+  const svg = document.getElementById('calArrowSvg');
+  if (!stage || !svg) return;
+
+  const showAll = Boolean(STATE.calShowAllArrows || STATE.calLinkMode);
+  const focusChain = STATE.calHoverChainId || '';
+  if (!showAll && !focusChain) {
+    svg.innerHTML = '';
+    return;
+  }
+
+  const edges = (STATE._calActiveEdges || []).filter(function (e) {
+    return showAll || (focusChain && e.chainId === focusChain);
+  });
+  if (!edges.length) {
+    svg.innerHTML = '';
+    return;
+  }
+
+  const stageRect = stage.getBoundingClientRect();
+  if (stageRect.width < 10 || stageRect.height < 10) return;
+
+  svg.setAttribute('viewBox', '0 0 ' + Math.round(stageRect.width) + ' ' + Math.round(stageRect.height));
+
+  const nodesByUid = {};
+  stage.querySelectorAll('[data-cal-block-uid], [data-cal-chip-uid]').forEach(function (el) {
+    const u = el.getAttribute('data-cal-block-uid') || el.getAttribute('data-cal-chip-uid');
+    if (!u) return;
+    if (!nodesByUid[u]) nodesByUid[u] = [];
+    nodesByUid[u].push(el);
+  });
+
+  const tgScroll = document.getElementById('calTgScroll');
+  const scRect = tgScroll ? tgScroll.getBoundingClientRect() : null;
+  function isNodeVisibleInScroll(el, r) {
+    if (!tgScroll || !scRect || !tgScroll.contains(el)) return true;
+    return r.bottom > scRect.top + 4 && r.top < scRect.bottom - 4;
+  }
+
+  const paths = [];
+  edges.forEach(function (edge) {
+    const fList = nodesByUid[edge.fromUid];
+    const tList = nodesByUid[edge.toUid];
+    if (!fList || !fList.length || !tList || !tList.length) return;
+    const fromEl = fList[fList.length - 1];
+    const toEl = tList[0];
+    if (!fromEl || !toEl || fromEl === toEl) return;
+
+    const fromR = fromEl.getBoundingClientRect();
+    const toR = toEl.getBoundingClientRect();
+    if (fromR.width < 2 || toR.width < 2) return;
+    if (!isNodeVisibleInScroll(fromEl, fromR) || !isNodeVisibleInScroll(toEl, toR)) return;
+
+    const dPath = computeCalArrowPath(fromR, toR, stageRect);
+    const isFocused = Boolean(focusChain && edge.chainId === focusChain);
+    const opacity = (focusChain && !isFocused) ? '0.28' : (isFocused ? '1' : '0.86');
+    const stroke = isFocused ? '#1d4ed8' : '#2563eb';
+    const marker = isFocused ? 'url(#calArrowHeadFocus)' : 'url(#calArrowHeadBase)';
+
+    paths.push(
+      '<path class="cal-arrow-halo" d="' + dPath + '" style="opacity:' + opacity + ';"></path>' +
+      '<path class="cal-arrow-path' + (isFocused ? ' is-focused' : '') + '" ' +
+        'data-edge-from="' + esc(edge.fromUid) + '" data-edge-to="' + esc(edge.toUid) + '" ' +
+        'd="' + dPath + '" stroke="' + stroke + '" marker-end="' + marker + '" style="opacity:' + opacity + ';"></path>'
+    );
+  });
+
+  if (!paths.length) {
+    svg.innerHTML = '';
+    return;
+  }
+
+  const defs =
+    '<defs>' +
+      '<marker id="calArrowHeadBase" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">' +
+        '<path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#2563eb"></path>' +
+      '</marker>' +
+      '<marker id="calArrowHeadFocus" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">' +
+        '<path d="M 0 1 L 9.5 5 L 0 9 z" fill="#1d4ed8"></path>' +
+      '</marker>' +
+    '</defs>';
+
+  svg.innerHTML = defs + paths.join('');
+}
+
 function afterCalendarRender(preserveScroll) {
   const sc = document.getElementById('calTgScroll');
-  if (!sc) return;
-  if (preserveScroll && STATE.calScrollTop !== null && !STATE.calNeedsAutoScroll) {
-    sc.scrollTop = STATE.calScrollTop;
-  } else {
-    // Auto-scroll to 07:40 (or earliest timed event - 30m) so work hours appear right away
-    const px10 = getCalPxPer10Min();
-    let targetSlot = 46; // 07:40
-    const allTimed = getUnifiedCalItems().filter(function (it) {
-      return it.isTimed && it.startDate <= (STATE.calDate || STATE.data.today) && it.endDate >= (STATE.calDate || STATE.data.today);
-    });
-    if (allTimed.length) {
-      const earliestMin = Math.min.apply(null, allTimed.map(function (it) { return it.startMins; }));
-      targetSlot = Math.max(0, Math.floor((earliestMin - 30) / 10));
+  if (sc) {
+    if (preserveScroll && STATE.calScrollTop !== null && !STATE.calNeedsAutoScroll) {
+      sc.scrollTop = STATE.calScrollTop;
+    } else {
+      // Auto-scroll to 07:40 (or earliest timed event - 30m) so work hours appear right away
+      const px10 = getCalPxPer10Min();
+      let targetSlot = 46; // 07:40
+      const allTimed = getUnifiedCalItems(false).filter(function (it) {
+        return it.isTimed && it.startDate <= (STATE.calDate || STATE.data.today) && it.endDate >= (STATE.calDate || STATE.data.today);
+      });
+      if (allTimed.length) {
+        const earliestMin = Math.min.apply(null, allTimed.map(function (it) { return it.startMins; }));
+        targetSlot = Math.max(0, Math.floor((earliestMin - 30) / 10));
+      }
+      sc.scrollTop = targetSlot * px10;
+      STATE.calNeedsAutoScroll = false;
+      STATE.calScrollTop = sc.scrollTop;
     }
-    sc.scrollTop = targetSlot * px10;
-    STATE.calNeedsAutoScroll = false;
-    STATE.calScrollTop = sc.scrollTop;
+    sc.addEventListener('scroll', function () {
+      STATE.calScrollTop = sc.scrollTop;
+      scheduleDrawCalendarArrows();
+    }, { passive: true });
   }
-  sc.addEventListener('scroll', function () {
-    STATE.calScrollTop = sc.scrollTop;
-  }, { passive: true });
+  drawCalendarArrows();
 }
 
 /* ==========================================================================
@@ -1750,9 +2541,13 @@ function afterCalendarRender(preserveScroll) {
 let CAL_DRAG = null;
 
 function findCalItemByUid(uid) {
-  const all = getUnifiedCalItems();
+  const all = getUnifiedCalItems(false);
   for (let i = 0; i < all.length; i++) {
     if (all[i].uid === uid) return all[i];
+  }
+  const allUnfiltered = getUnifiedCalItems(true);
+  for (let j = 0; j < allUnfiltered.length; j++) {
+    if (allUnfiltered[j].uid === uid) return allUnfiltered[j];
   }
   return null;
 }
@@ -1806,9 +2601,12 @@ function autoScrollTimeGridOnDrag(clientY) {
 function openCalItemModal(uid) {
   const parts = String(uid || '').split(':');
   const kind = parts[0];
-  const id = parts.slice(1).join(':');
+  const rawRest = parts.slice(1).join(':');
+  const atIdx = rawRest.indexOf('@');
+  const id = atIdx === -1 ? rawRest : rawRest.slice(0, atIdx);
+  const stepDate = atIdx === -1 ? '' : rawRest.slice(atIdx + 1);
   if (kind === 'task') openTaskModal(id);
-  else if (kind === 'misc') openMiscModal(id);
+  else if (kind === 'misc') openMiscModal(id, null, stepDate);
   else if (kind === 'gcal') openGcalModal(id);
 }
 
@@ -1854,8 +2652,15 @@ function applyOptimisticScheduleUpdate(item, next) {
   }
 
   if (item.kind === 'misc') {
-    const m = STATE.data.miscList.find(function (x) { return x.id === item.id; });
+    const m = STATE.data.miscList.find(function (x) { return x.id === (item.baseId || item.id); });
     if (!m) return null;
+    if (item.isInlineStep) {
+      mutateMiscInlineStepInRecord(m, item, next);
+      return {
+        kind: 'misc-inline',
+        id: m.id
+      };
+    }
     if (next.date) m.date = next.date;
     else if (typeof next.deltaDays === 'number' && next.deltaDays !== 0) m.date = addDays(m.date, next.deltaDays);
     if (next.allDay) {
@@ -1870,7 +2675,7 @@ function applyOptimisticScheduleUpdate(item, next) {
       id: m.id,
       date: m.date,
       startTime: m.startTime,
-      endTime: m.endTime,
+      endTime: m.startTime ? m.endTime : '',
       allDay: !m.startTime
     };
   }
@@ -1902,6 +2707,14 @@ function applyOptimisticScheduleUpdate(item, next) {
 function persistScheduleChange(changePayload) {
   if (!changePayload) return;
   commitLocalOptimisticRender();
+  if (changePayload.kind === 'misc-inline') {
+    enqueueSyncOp(
+      'misc:' + changePayload.id,
+      'saveMisc',
+      buildSaveMiscPayloadFromState(changePayload.id, false)
+    );
+    return;
+  }
   enqueueSyncOp(
     changePayload.kind + ':' + changePayload.id,
     'updateSchedule',
@@ -1910,9 +2723,34 @@ function persistScheduleChange(changePayload) {
 }
 
 (function attachCalendarPointerEngine() {
+  window.addEventListener('resize', function () {
+    if (STATE.tab === 'calendar') scheduleDrawCalendarArrows();
+  });
+
+  document.addEventListener('pointerover', function (e) {
+    if (STATE.tab !== 'calendar' || CAL_DRAG) return;
+    const node = e.target && e.target.closest ? e.target.closest('[data-chain-id]') : null;
+    const cid = node ? (node.getAttribute('data-chain-id') || '') : '';
+    if (cid !== STATE.calHoverChainId) {
+      setHoveredChainId(cid);
+    }
+  });
+
   document.addEventListener('pointerdown', function (e) {
     if (STATE.tab !== 'calendar' || !STATE.data) return;
     if (e.button && e.button !== 0) return;
+
+    const jumpPill = e.target.closest('[data-jump-cal-date]');
+    if (jumpPill) {
+      e.preventDefault();
+      e.stopPropagation();
+      const jDate = jumpPill.getAttribute('data-jump-cal-date');
+      if (jDate) {
+        STATE.calDate = jDate;
+        render(true);
+      }
+      return;
+    }
 
     const rzHandle = e.target.closest('.cal-rz-handle');
     const evBlock = e.target.closest('[data-cal-block-uid]');
@@ -1921,6 +2759,17 @@ function persistScheduleChange(changePayload) {
 
     // Ignore clicks on buttons/inputs inside cells
     if (!rzHandle && !evBlock && !chipEl && e.target.closest('button, input, select, a')) return;
+
+    // In direct click-to-link mode, disable resize/slot-create and treat chip/block clicks cleanly
+    if (STATE.calLinkMode && (evBlock || chipEl)) {
+      e.preventDefault();
+      e.stopPropagation();
+      const targetUid = evBlock
+        ? evBlock.getAttribute('data-cal-block-uid')
+        : chipEl.getAttribute('data-cal-chip-uid');
+      handleCalLinkModeClick(targetUid);
+      return;
+    }
 
     const isTouch = e.pointerType === 'touch';
 
@@ -2771,12 +3620,16 @@ function buildMiscCardsHtml() {
   const nextStatusMap = { '진행중': '완료', '부품대기': '진행중', '완료': '진행중' };
   return filtered.length ? filtered.map(function (m) {
     const nextSt = nextStatusMap[m.status] || '완료';
+    const inlineSteps = parseMiscInlineSteps(m);
+    const latestDate = inlineSteps ? inlineSteps[inlineSteps.length - 1].date : m.date;
     return '<div class="item-card" style="margin-bottom:9px;">' +
       '<div class="item-top">' +
         '<div class="item-badges">' +
           '<span class="pill pill-id">' + esc(m.id) + '</span>' +
           '<span class="pill pill-cat">' + esc(m.category) + '</span>' +
           '<span class="pill ' + statusPillClass(m.status) + '">' + esc(m.status) + '</span>' +
+          (inlineSteps ? '<span class="pill pill-prog tabular">🔗 연속 ' + inlineSteps.length + '단계</span>' : '') +
+          (m.prevId ? '<span class="pill pill-plan tabular">🔗 선행연결</span>' : '') +
           (m.startTime ? '<span class="pill pill-prog tabular">⏰ ' + esc(m.startTime + (m.endTime ? '~' + m.endTime : '')) + '</span>' : '') +
           (m.owner ? '<span class="sec-sub">👤 ' + esc(m.owner) + '</span>' : '') +
         '</div>' +
@@ -2788,7 +3641,8 @@ function buildMiscCardsHtml() {
           (m.status === '완료' ? '↩ 진행중으로' : '✓ ' + nextSt + ' 처리') +
         '</button>' +
         (m.status !== '부품대기' ? '<button type="button" class="btn btn-xs" onclick="runCycleMisc(\'' + esc(m.id) + '\',\'부품대기\')">⏳ 부품대기</button>' : '') +
-        (m.date ? '<button type="button" class="btn btn-xs btn-soft" onclick="openCalendarAtDate(\'' + esc(m.date) + '\',\'day\')">📅 10분 시간배치</button>' : '') +
+        (inlineSteps ? '<button type="button" class="btn btn-xs btn-soft" onclick="STATE.calShowAllArrows=true;openCalendarAtDate(\'' + esc(latestDate) + '\',\'month\')">🏹 화살표 흐름</button>' : '') +
+        (latestDate ? '<button type="button" class="btn btn-xs btn-soft" onclick="openCalendarAtDate(\'' + esc(latestDate) + '\',\'day\')">📅 10분 시간배치</button>' : '') +
         '<button type="button" class="btn btn-xs" style="margin-left:auto;" onclick="openMiscModal(\'' + esc(m.id) + '\')">✏️ 수정</button>' +
       '</div>' +
     '</div>';
@@ -2964,6 +3818,152 @@ function submitProject() {
   }, prjFields), isNew ? localId : '');
 }
 
+function normalizePrevRefValue(rawPrev) {
+  const v = String(rawPrev || '').trim();
+  if (!v) return '';
+  if (v.indexOf('task:') === 0 || v.indexOf('misc:') === 0) return v.split('@')[0];
+  if (v.indexOf('TASK-') === 0) return 'task:' + v;
+  if (v.indexOf('MISC-') === 0) return 'misc:' + v;
+  return v;
+}
+
+function buildPrevScheduleOptionsHtml(selfBaseUid, curPrevVal) {
+  const normCur = normalizePrevRefValue(curPrevVal);
+  const miscList = STATE.data.miscList || [];
+  const taskList = STATE.data.tasks || [];
+  let found = !normCur;
+
+  const miscOpts = miscList.filter(function (m) {
+    return ('misc:' + m.id) !== selfBaseUid;
+  }).map(function (m) {
+    const val = 'misc:' + m.id;
+    const sel = val === normCur;
+    if (sel) found = true;
+    const steps = parseMiscInlineSteps(m);
+    const dateLbl = steps ? (shortMD(steps[0].date) + '~' + shortMD(steps[steps.length - 1].date)) : shortMD(m.date);
+    const titleStr = firstLine(m.content).slice(0, 36);
+    return '<option value="' + esc(val) + '"' + (sel ? ' selected' : '') + '>' +
+      esc('🧰 ' + m.id + ' (' + dateLbl + ') [' + m.category + '] ' + titleStr) +
+    '</option>';
+  }).join('');
+
+  const taskOpts = taskList.filter(function (t) {
+    return ('task:' + t.id) !== selfBaseUid;
+  }).map(function (t) {
+    const val = 'task:' + t.id;
+    const sel = val === normCur;
+    if (sel) found = true;
+    const dateLbl = shortMD(t.dueDate || t.startDate);
+    return '<option value="' + esc(val) + '"' + (sel ? ' selected' : '') + '>' +
+      esc('📌 ' + t.id + ' (' + dateLbl + ') [' + t.projectId + '] ' + t.name.slice(0, 34)) +
+    '</option>';
+  }).join('');
+
+  return '<option value=""' + (!normCur ? ' selected' : '') + '>-- 선행 일정 연결 없음 (독립 일정) --</option>' +
+    (!found && normCur ? '<option value="' + esc(normCur) + '" selected>' + esc(normCur) + '</option>' : '') +
+    (miscOpts ? '<optgroup label="🧰 잡무 · 구매기록">' + miscOpts + '</optgroup>' : '') +
+    (taskOpts ? '<optgroup label="📌 프로젝트 세부작업">' + taskOpts + '</optgroup>' : '');
+}
+
+function jumpModalChainStep(uid, stepDate, sameBase) {
+  closeModal();
+  if (sameBase && stepDate) {
+    openCalendarAtDate(stepDate, 'day');
+  } else {
+    openCalItemModal(uid);
+  }
+}
+
+function buildChainTimelineBoxHtml(baseUid, focusStepDate) {
+  if (!baseUid) return '';
+  const all = getUnifiedCalItems(true);
+  let hit = null;
+  for (let i = 0; i < all.length; i++) {
+    if (all[i].baseUid === baseUid && all[i].chainMembers && all[i].chainMembers.length >= 2) {
+      hit = all[i];
+      break;
+    }
+  }
+  if (!hit) return '';
+
+  const members = hit.chainMembers;
+  const jumpMonthDate = focusStepDate || members[members.length - 1].startDate;
+
+  const rowsHtml = members.map(function (mem, idx) {
+    const sameBase = mem.baseUid === baseUid;
+    const isCur = sameBase && (!focusStepDate || mem.startDate === focusStepDate);
+    const timeStr = mem.isTimed ? (' · ⏰ ' + mem.startTime + '~' + mem.endTime) : '';
+    const detailStr = mem.isInlineStep ? firstLine(mem.stepDetail) : mem.shortTitle;
+    return '<div class="chain-step-item' + (isCur ? ' is-cur' : '') + '" ' +
+      'onclick="jumpModalChainStep(\'' + esc(mem.uid) + '\',\'' + esc(mem.startDate) + '\',' + (sameBase ? 'true' : 'false') + ')" ' +
+      'title="' + esc(sameBase ? '클릭하면 해당 날짜 10분 일간 시간표로 이동합니다' : '클릭하면 연결된 일정 상세 창을 엽니다') + '">' +
+        '<span class="pill pill-id tabular" style="flex-shrink:0;">' + (idx + 1) + '/' + members.length + '</span>' +
+        '<div style="flex:1;min-width:0;">' +
+          '<div class="tabular" style="font-size:11px;color:var(--text-muted);font-weight:700;">' +
+            esc(mem.startDate + ' (' + dowKr(mem.startDate) + ')' + timeStr) + ' · ' + mem.icon + ' ' + esc(mem.baseId) +
+          '</div>' +
+          '<div style="margin-top:1px;word-break:break-word;">' + esc(detailStr) + '</div>' +
+        '</div>' +
+        '<span class="pill ' + statusPillClass(mem.status) + '" style="flex-shrink:0;">' + esc(mem.status) + '</span>' +
+      '</div>';
+  }).join('');
+
+  return '<div class="chain-timeline-box">' +
+    '<div class="chain-timeline-hdr">' +
+      '<span>🏹 연속 진행 타임라인 (' + members.length + '단계 연결됨)</span>' +
+      '<button type="button" class="btn btn-xs btn-soft" onclick="closeModal();STATE.calShowAllArrows=true;openCalendarAtDate(\'' + esc(jumpMonthDate) + '\',\'month\')">캘린더 화살표 보기 →</button>' +
+    '</div>' +
+    '<div class="chain-step-list">' + rowsHtml + '</div>' +
+  '</div>';
+}
+
+function openFollowUpFromTask(tid) {
+  const src = STATE.data.tasks.find(function (x) { return x.id === tid; });
+  if (!src) return;
+  const nextDate = addDays(src.dueDate || src.startDate || STATE.data.today, 1);
+  closeModal();
+  openTaskModal(null, src.projectId, {
+    date: nextDate,
+    startTime: src.startTime || '',
+    endTime: src.endTime || '',
+    phase: src.phase,
+    prevId: 'task:' + src.id,
+    namePrefix: src.name + ' (후속) '
+  });
+}
+
+function openFollowUpFromMisc(mid) {
+  const src = STATE.data.miscList.find(function (x) { return x.id === mid; });
+  if (!src) return;
+  const steps = parseMiscInlineSteps(src);
+  const lastDate = steps ? steps[steps.length - 1].date : (src.date || STATE.data.today);
+  const nextDate = addDays(lastDate, 1);
+  const topic = (steps && steps[0].topic) ? steps[0].topic : firstLine(src.content).split('>')[0].trim();
+  closeModal();
+  openMiscModal(null, {
+    date: nextDate,
+    startTime: src.startTime || '',
+    endTime: src.endTime || '',
+    category: src.category,
+    owner: src.owner || '',
+    prevId: 'misc:' + src.id,
+    contentPrefix: topic ? (topic + ' - ') : ''
+  });
+}
+
+function appendDatedArrowToMiscInput() {
+  const ta = document.getElementById('fMiscContent');
+  if (!ta) return;
+  const refYmd = (STATE.tab === 'calendar' && STATE.calDate) ? STATE.calDate : STATE.data.today;
+  const dt = parseYMD(refYmd) || new Date();
+  const mdStr = (dt.getMonth() + 1) + '/' + dt.getDate();
+  const cur = ta.value;
+  const sep = (!cur || /\n\s*$/.test(cur)) ? '' : '\n';
+  ta.value = cur + sep + '>> ' + mdStr + ' ';
+  ta.focus();
+  ta.selectionStart = ta.selectionEnd = ta.value.length;
+}
+
 function openTaskModal(tid, presetPrjId, presetSched) {
   const t = tid ? STATE.data.tasks.find(function (x) { return x.id === tid; }) : null;
   const dd = STATE.data.dropdowns;
@@ -2975,13 +3975,18 @@ function openTaskModal(tid, presetPrjId, presetSched) {
   const defDate = (presetSched && presetSched.date) ? presetSched.date : STATE.data.today;
   const curStartTime = t ? (t.startTime || '') : ((presetSched && presetSched.startTime) || '');
   const curEndTime = t ? (t.endTime || '') : ((presetSched && presetSched.endTime) || '');
+  const curPrevId = t ? (t.prevId || '') : ((presetSched && presetSched.prevId) || '');
+  const defPhase = t ? t.phase : ((presetSched && presetSched.phase) || dd.phase[0]);
+  const defName = t ? t.name : ((presetSched && presetSched.namePrefix) || '');
+  const chainBoxHtml = t ? buildChainTimelineBoxHtml('task:' + t.id, '') : '';
 
   const body = '' +
     '<input type="hidden" id="fTaskId" value="' + esc(t ? t.id : '') + '">' +
+    chainBoxHtml +
     '<div class="form-group"><label class="form-label">소속 프로젝트 *</label><select class="select" id="fTaskPrj">' + prjOpts + '</select></div>' +
-    '<div class="form-group"><label class="form-label">세부작업명 *</label><input class="input" id="fTaskName" value="' + esc(t ? t.name : '') + '" placeholder="예: 견적 검토 및 일정 확정"></div>' +
+    '<div class="form-group"><label class="form-label">세부작업명 *</label><input class="input" id="fTaskName" value="' + esc(defName) + '" placeholder="예: 견적 검토 및 일정 확정"></div>' +
     '<div class="form-row-2">' +
-      '<div class="form-group"><label class="form-label">단계(Phase)</label><select class="select" id="fTaskPhase">' + buildOptions(dd.phase, t ? t.phase : dd.phase[0]) + '</select></div>' +
+      '<div class="form-group"><label class="form-label">단계(Phase)</label><select class="select" id="fTaskPhase">' + buildOptions(dd.phase, defPhase) + '</select></div>' +
       '<div class="form-group"><label class="form-label">상태</label><select class="select" id="fTaskStat">' + buildOptions(dd.taskStatus, t ? t.status : '진행중') + '</select></div>' +
     '</div>' +
     '<div class="form-row-2">' +
@@ -2999,13 +4004,20 @@ function openTaskModal(tid, presetPrjId, presetSched) {
       '</div>' +
     '</div>' +
     '<div class="form-group">' +
+      '<label class="form-label">🔗 선행(이전) 일정 화살표 연결</label>' +
+      '<select class="select" id="fTaskPrevId">' + buildPrevScheduleOptionsHtml(t ? ('task:' + t.id) : '', curPrevId) + '</select>' +
+    '</div>' +
+    '<div class="form-group">' +
       '<label class="form-label">진척률: <strong id="fTaskPctVal" class="tabular">' + pct + '%</strong></label>' +
       '<input type="range" min="0" max="100" step="10" id="fTaskPct" value="' + pct + '" style="width:100%;accent-color:var(--primary);" oninput="document.getElementById(\'fTaskPctVal\').textContent=this.value+\'%\'">' +
     '</div>' +
     '<div class="form-group"><label class="form-label">산출물 및 메모</label><textarea class="textarea" id="fTaskMemo">' + esc(t ? t.memo : '') + '</textarea></div>';
 
   showModal(t ? '세부작업 수정 (' + esc(t.id) + ')' : '새 세부작업 추가', body,
-    (t ? '<button type="button" class="btn btn-soft" style="margin-right:auto;" onclick="closeModal();openLogModal(null,\'' + esc(t.id) + '\')">📝 로그 쓰기</button>' : '') +
+    (t
+      ? '<button type="button" class="btn btn-soft" onclick="closeModal();openLogModal(null,\'' + esc(t.id) + '\')">📝 로그 쓰기</button>' +
+        '<button type="button" class="btn btn-soft" style="margin-right:auto;" onclick="openFollowUpFromTask(\'' + esc(t.id) + '\')" title="이 작업에서 화살표로 이어지는 다음 날짜 후속 작업을 생성합니다">↪ 후속 일정 잇기</button>'
+      : '') +
     '<button type="button" class="btn" onclick="closeModal()">취소</button>' +
     '<button type="button" class="btn btn-primary" id="btnSaveTask" onclick="submitTask()">저장</button>'
   );
@@ -3019,6 +4031,7 @@ function submitTask() {
   if (stTime && (!enTime || timeToMins(enTime) <= timeToMins(stTime))) {
     enTime = minsToTime(Math.min(1440, timeToMins(stTime) + 60));
   }
+  const prevIdVal = document.getElementById('fTaskPrevId') ? document.getElementById('fTaskPrevId').value.trim() : '';
   const cleanMemo = stripTimeTag(document.getElementById('fTaskMemo').value);
   const existingId = document.getElementById('fTaskId').value.trim();
   const isNew = !existingId;
@@ -3040,7 +4053,8 @@ function submitTask() {
     progress: pctVal,
     memo: cleanMemo,
     startTime: stTime || '',
-    endTime: stTime ? enTime : ''
+    endTime: stTime ? enTime : '',
+    prevId: prevIdVal
   };
 
   if (isNew) {
@@ -3055,17 +4069,23 @@ function submitTask() {
   enqueueSyncOp('task:' + localId, 'saveTask', buildSaveTaskPayloadFromState(localId, isNew), isNew ? localId : '');
 }
 
-function openMiscModal(mid, presetSched) {
+function openMiscModal(mid, presetSched, focusStepDate) {
   const m = mid ? STATE.data.miscList.find(function (x) { return x.id === mid; }) : null;
   const dd = STATE.data.dropdowns;
   const defDate = (presetSched && presetSched.date) ? presetSched.date : STATE.data.today;
   const curStartTime = m ? (m.startTime || '') : ((presetSched && presetSched.startTime) || '');
   const curEndTime = m ? (m.endTime || '') : ((presetSched && presetSched.endTime) || '');
+  const curPrevId = m ? (m.prevId || '') : ((presetSched && presetSched.prevId) || '');
+  const defCat = m ? m.category : ((presetSched && presetSched.category) || '구매요청');
+  const defOwner = m ? m.owner : ((presetSched && presetSched.owner) || '');
+  const defContent = m ? m.content : ((presetSched && presetSched.contentPrefix) || '');
+  const chainBoxHtml = m ? buildChainTimelineBoxHtml('misc:' + m.id, focusStepDate || '') : '';
 
   const body = '' +
     '<input type="hidden" id="fMiscId" value="' + esc(m ? m.id : '') + '">' +
+    chainBoxHtml +
     '<div class="form-row-2">' +
-      '<div class="form-group"><label class="form-label">날짜</label><input class="input" type="date" id="fMiscDate" value="' + esc(m ? m.date : defDate) + '"></div>' +
+      '<div class="form-group"><label class="form-label">기준(최초) 날짜</label><input class="input" type="date" id="fMiscDate" value="' + esc(m ? m.date : defDate) + '"></div>' +
       '<div class="form-group"><label class="form-label">상태</label><select class="select" id="fMiscStat">' + buildOptions(dd.miscStatus, m ? m.status : '진행중') + '</select></div>' +
     '</div>' +
     '<div class="form-row-2">' +
@@ -3079,12 +4099,23 @@ function openMiscModal(mid, presetSched) {
       '</div>' +
     '</div>' +
     '<div class="form-row-2">' +
-      '<div class="form-group"><label class="form-label">분류</label><select class="select" id="fMiscCat">' + buildOptions(dd.miscCategory, m ? m.category : '구매요청') + '</select></div>' +
-      '<div class="form-group"><label class="form-label">담당자</label><input class="input" id="fMiscOwner" value="' + esc(m ? m.owner : '') + '" placeholder="선택 입력"></div>' +
+      '<div class="form-group"><label class="form-label">분류</label><select class="select" id="fMiscCat">' + buildOptions(dd.miscCategory, defCat) + '</select></div>' +
+      '<div class="form-group"><label class="form-label">담당자</label><input class="input" id="fMiscOwner" value="' + esc(defOwner) + '" placeholder="선택 입력"></div>' +
     '</div>' +
-    '<div class="form-group"><label class="form-label">내용 *</label><textarea class="textarea" style="min-height:110px;" id="fMiscContent" placeholder="구매요청 내역, 업체 결제 조건, 설비 점검 메모 등">' + esc(m ? m.content : '') + '</textarea></div>';
+    '<div class="form-group">' +
+      '<label class="form-label">🔗 선행(이전) 일정 화살표 연결</label>' +
+      '<select class="select" id="fMiscPrevId">' + buildPrevScheduleOptionsHtml(m ? ('misc:' + m.id) : '', curPrevId) + '</select>' +
+    '</div>' +
+    '<div class="form-group">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px;">' +
+        '<label class="form-label" style="margin-bottom:0;">내용 * <span style="font-weight:500;font-size:11px;color:var(--text-muted);">(내용에 &gt;&gt; 12/14 처럼 적으면 날짜별 자동 화살표 연결!)</span></label>' +
+        '<button type="button" class="btn btn-xs btn-soft" onclick="appendDatedArrowToMiscInput()">+ &gt;&gt; 날짜 줄 추가</button>' +
+      '</div>' +
+      '<textarea class="textarea" style="min-height:118px;" id="fMiscContent" placeholder="예: ZR9 라인 전기배관 공사 > 12/8 전선관 60% 완료 >> 12/14 분전함 추가 제작">' + esc(defContent) + '</textarea>' +
+    '</div>';
 
   showModal(m ? '잡무·구매 기록 수정 (' + esc(m.id) + ')' : '새 잡무·구매 기록', body,
+    (m ? '<button type="button" class="btn btn-soft" style="margin-right:auto;" onclick="openFollowUpFromMisc(\'' + esc(m.id) + '\')" title="이 기록에서 화살표로 이어지는 별도 후속 일정을 새로 생성합니다">↪ 후속 일정 잇기</button>' : '') +
     '<button type="button" class="btn" onclick="closeModal()">취소</button>' +
     '<button type="button" class="btn btn-primary" id="btnSaveMisc" onclick="submitMisc()">저장</button>'
   );
@@ -3098,6 +4129,7 @@ function submitMisc() {
   if (stTime && (!enTime || timeToMins(enTime) <= timeToMins(stTime))) {
     enTime = minsToTime(Math.min(1440, timeToMins(stTime) + 60));
   }
+  const prevIdVal = document.getElementById('fMiscPrevId') ? document.getElementById('fMiscPrevId').value.trim() : '';
   const cleanContent = stripTimeTag(rawInput);
   const existingId = document.getElementById('fMiscId').value.trim();
   const isNew = !existingId;
@@ -3110,7 +4142,8 @@ function submitMisc() {
     owner: document.getElementById('fMiscOwner').value.trim(),
     content: cleanContent,
     startTime: stTime || '',
-    endTime: stTime ? enTime : ''
+    endTime: stTime ? enTime : '',
+    prevId: prevIdVal
   };
 
   if (isNew) {

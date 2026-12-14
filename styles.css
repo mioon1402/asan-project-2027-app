@@ -1623,6 +1623,141 @@ tr.g-row-task td.sticky-col { background: #ffffff; color: #334155; }
   margin-top: 1px;
 }
 
+/* --- Schedule Chain Badges, Hover Focus, Link Mode & SVG Arrow Overlay --- */
+.cal-month-inner,
+.cal-tg-inner {
+  position: relative;
+}
+.cal-arrow-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 26;
+  overflow: visible;
+}
+.cal-arrow-halo {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.9);
+  stroke-width: 5.5;
+  stroke-linecap: round;
+}
+.cal-arrow-path {
+  fill: none;
+  stroke-width: 2.35;
+  stroke-linecap: round;
+}
+.cal-arrow-path.is-focused {
+  stroke-width: 2.8;
+  stroke-dasharray: 6 4;
+  animation: arrowDashFlow 0.75s linear infinite;
+}
+@keyframes arrowDashFlow {
+  to { stroke-dashoffset: -10; }
+}
+
+.cal-chain-pill {
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.11);
+  color: inherit;
+  flex-shrink: 0;
+  letter-spacing: -0.02em;
+}
+.cal-has-focus .cal-chip:not(.cal-chain-focus),
+.cal-has-focus .cal-ev-block:not(.cal-chain-focus) {
+  opacity: 0.38;
+}
+.cal-chain-focus {
+  opacity: 1 !important;
+  z-index: 23 !important;
+  box-shadow: 0 0 0 2px #1d4ed8, 0 5px 14px rgba(29, 78, 216, 0.25) !important;
+}
+
+.cal-link-banner {
+  background: #eff6ff;
+  border: 1.5px solid #60a5fa;
+  color: #1e3a8a;
+  border-radius: 10px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  font-size: 12.5px;
+  font-weight: 700;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cal-link-mode .cal-chip,
+.cal-link-mode .cal-ev-block {
+  cursor: pointer !important;
+}
+.cal-link-src {
+  box-shadow: 0 0 0 2.5px #2563eb, 0 0 0 6px rgba(37, 99, 235, 0.22) !important;
+  z-index: 27 !important;
+}
+
+.cal-day-chain-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  cursor: pointer;
+}
+.cal-day-chain-nav:hover {
+  background: #ffffff;
+}
+
+.chain-timeline-box {
+  background: #f8fafc;
+  border: 1px solid var(--border-strong);
+  border-radius: 11px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.chain-timeline-hdr {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--primary);
+  margin-bottom: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.chain-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.chain-step-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+.chain-step-item:hover {
+  border-color: #93c5fd;
+}
+.chain-step-item.is-cur {
+  background: #eff6ff;
+  border-color: #60a5fa;
+  font-weight: 700;
+}
+
 /* ===== Desktop Responsive ===== */
 @media (min-width: 768px) {
   .topbar { padding: 0 24px; }
