@@ -1,9 +1,9 @@
-const CACHE_NAME = 'pm2027-pwa-v5.6.0';
+const CACHE_NAME = 'pm2027-pwa-v5.7.0';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './styles.css?v=5.6.0',
-  './app.js?v=5.6.0',
+  './styles.css?v=5.7.0',
+  './app.js?v=5.7.0',
   './manifest.json',
   './favicon.png',
   './icons/icon-192.png',
@@ -13,7 +13,9 @@ const SHELL_ASSETS = [
 
 self.addEventListener('install', event => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then(cache => cache.addAll(SHELL_ASSETS.map(u => new Request(u, { cache: 'no-cache' }))))
+    caches.open(CACHE_NAME).then(cache =>
+      cache.addAll(SHELL_ASSETS.map(u => new Request(u, { cache: 'no-cache' })))
+    )
   );
   self.skipWaiting();
 });
@@ -33,16 +35,26 @@ self.addEventListener('fetch', event => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Network-first for HTML/JS/CSS so GitHub Pages updates land immediately, fallback to cache offline
+  // Network-first for HTML/JS/CSS so GitHub Pages updates land immediately; safe offline fallback
   event.respondWith(
     fetch(req.url, { cache: 'no-cache', credentials: 'same-origin' })
       .then(res => {
         if (res && res.status === 200) {
           const copy = res.clone();
-          caches.open(CACHE_NAME).then(cache => cache.put(req, copy));
+          caches.open(CACHE_NAME).then(cache => cache.put(req, copy)).catch(() => {});
         }
         return res;
       })
-      .catch(() => caches.match(req).then(hit => hit || caches.match('./index.html')))
+      .catch(async () => {
+        const exact = await caches.match(req);
+        if (exact) return exact;
+        const loose = await caches.match(req, { ignoreSearch: true });
+        if (loose) return loose;
+        if (req.mode === 'navigate') {
+          const shell = await caches.match('./index.html');
+          if (shell) return shell;
+        }
+        return Response.error();
+      })
   );
 });

@@ -1,9 +1,9 @@
 /* ==========================================================================
-   2027 Project Management Mobile PWA — Client Logic (app.js v5.6)
-   Standalone GitHub Pages PWA + Google Sheets Modal + Fast JSON API (v5.6)
+   2027 Project Management Mobile PWA — Client Logic (app.js v5.7)
+   Standalone GitHub Pages PWA + Google Sheets Modal + Fast JSON API (v5.7)
+   - Mobile-First At-a-Glance Calendar + Selected-Day Split Panel + 7-Day Strip
    - Continuing Multi-Day Schedule Arrow Chains (SVG Curves + >> 날짜 Auto-Chain)
-   - Instant 0ms Optimistic UI + Ordered/Batched Background Sync Queue (SYNC_ENGINE)
-   - Unified Drag & Drop Calendar (세부작업_WBS + 잡무_및_구매기록 + 구글캘린더_일정)
+   - Instant 0ms Optimistic UI + Deadlock-Proof Background Sync Queue (SYNC_ENGINE)
    - Month / Week / Day (10-Minute Precision Drag & Resize Time-Blocking)
    ========================================================================== */
 
@@ -64,8 +64,9 @@ const STATE = {
   calSources: { task: true, misc: true, gcal: true },
   calHideDone: false,
   calZoom: 'normal',        // 'compact' (14px) | 'normal' (22px) | 'wide' (30px) per 10 mins
+  calMobileFit: true,       // fit all 7 columns on mobile screen at a glance (< 768px)
   calShowAllArrows: false,  // toggle all chain SVG arrows ON/OFF
-  calHoverChainId: '',      // currently hovered chain ID for spotlight + animated arrows
+  calHoverChainId: '',      // currently hovered/focused chain ID for spotlight + animated arrows
   calLinkMode: false,       // click-to-link predecessor -> successor mode
   calLinkSourceUid: '',     // selected predecessor UID in calLinkMode
   calScrollTop: null,
@@ -157,7 +158,7 @@ async function apiCall(action, payload) {
   const apiUrl = getApiUrl();
   if (!apiUrl) {
     setSyncStatus('서버 미설정', 'warn');
-    showConnError('Apps Script v5.5 웹앱 배포 주소(/exec)를 먼저 등록해 주세요. (구글 시트 [앱_보안설정] B6 원클릭 링크 사용)');
+    showConnError('Apps Script v5.7 웹앱 배포 주소(/exec)를 먼저 등록해 주세요. (구글 시트 [앱_보안설정] B6 원클릭 링크 사용)');
     throw new Error('API_URL_MISSING');
   }
 
@@ -168,8 +169,10 @@ async function apiCall(action, payload) {
   }
 
   let resp;
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timerId = ctrl ? setTimeout(function () { ctrl.abort(); }, 25000) : null;
   try {
-    resp = await fetch(apiUrl, {
+    resp = await fetch(apiUrl, Object.assign({
       method: 'POST',
       redirect: 'follow',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -178,11 +181,18 @@ async function apiCall(action, payload) {
         pin: pin,
         payload: payload || {}
       })
-    });
+    }, ctrl ? { signal: ctrl.signal } : {}));
   } catch (netErr) {
     setSyncStatus('연결 실패', 'warn');
-    showConnError('서버 연결에 실패했습니다. Apps Script 웹앱이 「모든 사용자」 권한으로 배포되었는지와 인터넷 연결을 확인해 주세요.');
-    throw new Error('네트워크/CORS 연결 실패 — Apps Script 배포 권한(모든 사용자)을 확인하세요.');
+    const isTimeout = netErr && netErr.name === 'AbortError';
+    showConnError(isTimeout
+      ? '서버 응답 시간이 초과되었습니다(25초). 네트워크 상태를 확인한 뒤 🔄 새로고침을 눌러 주세요.'
+      : '서버 연결에 실패했습니다. Apps Script 웹앱이 「모든 사용자」 권한으로 배포되었는지와 인터넷 연결을 확인해 주세요.');
+    throw new Error(isTimeout
+      ? '서버 응답 시간 초과 — 잠시 후 다시 시도하세요.'
+      : '네트워크/CORS 연결 실패 — Apps Script 배포 권한(모든 사용자)을 확인하세요.');
+  } finally {
+    if (timerId) clearTimeout(timerId);
   }
 
   const text = await resp.text();
@@ -191,7 +201,7 @@ async function apiCall(action, payload) {
     json = JSON.parse(text);
   } catch (parseErr) {
     setSyncStatus('응답 오류', 'warn');
-    showConnError('서버가 JSON 대신 HTML(구글 로그인 화면 등)을 반환했습니다. Code.gs v5.5가 「모든 사용자」 권한으로 새 버전 배포되었는지 확인해 주세요.');
+    showConnError('서버가 JSON 대신 HTML(구글 로그인 화면 등)을 반환했습니다. Code.gs v5.7이 「모든 사용자」 권한으로 새 버전 배포되었는지 확인해 주세요.');
     throw new Error('JSON 파싱 실패 (Apps Script 새 버전 배포 확인 필요)');
   }
 
@@ -552,6 +562,16 @@ function mutateMiscInlineStepInRecord(m, item, next) {
     newDate = addDays(origStepDate, next.deltaDays);
   }
 
+  // Prevent accidentally dropping one step onto another existing step date of the same MISC record
+  if (newDate !== origStepDate) {
+    const existingSteps = parseMiscInlineSteps(m) || [];
+    const hasCollision = existingSteps.some(function (s) { return s.date === newDate; });
+    if (hasCollision) {
+      showToast('같은 잡무 기록 내 이미 ' + shortMD(newDate) + ' 단계가 있어 날짜 병합을 방지했습니다.', 'err');
+      return { aborted: true };
+    }
+  }
+
   let newSt = item.startTime || '';
   let newEt = item.endTime || '';
   if (next.allDay) {
@@ -565,18 +585,42 @@ function mutateMiscInlineStepInRecord(m, item, next) {
     newEt = minsToTime(Math.min(1440, timeToMins(newSt) + 60));
   }
 
+  const inlineRe = /(>>?)\s*((?:차주|금일|명일|내일)\s*)?((?:20\d{2}-\d{1,2}-\d{1,2})|(?:\d{1,2}\/\d{1,2}))(?![\/\d])(\s*\[\d{1,2}:\d{2}\s*~\s*\d{1,2}:\d{2}\])?(\s*)/g;
+
   if (item.isPrefixStep) {
+    const oldYr = (parseYMD(m.date) || new Date()).getFullYear();
+    const newYr = (parseYMD(newDate) || new Date()).getFullYear();
+    if (oldYr !== newYr) {
+      // Pin relative M/D tokens to YYYY-MM-DD before changing base m.date across years
+      const prevBaseDate = m.date;
+      m.content = String(m.content || '').replace(inlineRe, function (fullMatch, arrows, relWord, dateTok, oldTimeBracket, trailingWs) {
+        const ymd = resolveMiscInlineDate(dateTok, prevBaseDate);
+        if (!ymd || dateTok.indexOf('-') !== -1) return fullMatch;
+        const wsAfter = trailingWs && trailingWs.indexOf('\n') !== -1 ? trailingWs : ' ';
+        return arrows + ' ' + ymd + (oldTimeBracket || '') + wsAfter;
+      });
+    }
     m.date = newDate;
     m.startTime = newSt;
     m.endTime = newSt ? newEt : '';
   } else {
+    const prevBaseDate = m.date;
+    const baseYr = (parseYMD(prevBaseDate) || new Date()).getFullYear();
+    const targetYr = (parseYMD(newDate) || new Date()).getFullYear();
+    const willShiftBaseAcrossYear = (origStepDate === prevBaseDate && baseYr !== targetYr);
     let seenFirst = false;
-    const re = /(>>?)\s*((?:차주|금일|명일|내일)\s*)?((?:20\d{2}-\d{1,2}-\d{1,2})|(?:\d{1,2}\/\d{1,2}))(?![\/\d])(\s*\[\d{1,2}:\d{2}\s*~\s*\d{1,2}:\d{2}\])?(\s*)/g;
-    m.content = String(m.content || '').replace(re, function (fullMatch, arrows, relWord, dateTok, oldTimeBracket, trailingWs) {
-      const ymd = resolveMiscInlineDate(dateTok, m.date);
-      if (ymd !== origStepDate) return fullMatch;
+    m.content = String(m.content || '').replace(inlineRe, function (fullMatch, arrows, relWord, dateTok, oldTimeBracket, trailingWs) {
+      const ymd = resolveMiscInlineDate(dateTok, prevBaseDate);
+      if (ymd !== origStepDate) {
+        if (willShiftBaseAcrossYear && ymd && dateTok.indexOf('-') === -1) {
+          const wsPin = trailingWs && trailingWs.indexOf('\n') !== -1 ? trailingWs : ' ';
+          return arrows + ' ' + ymd + (oldTimeBracket || '') + wsPin;
+        }
+        return fullMatch;
+      }
       const dt = parseYMD(newDate);
-      const dateOut = dateTok.indexOf('-') !== -1
+      const useFullYmd = dateTok.indexOf('-') !== -1 || Math.abs(targetYr - baseYr) >= 1;
+      const dateOut = useFullYmd
         ? newDate
         : ((dt.getMonth() + 1) + '/' + dt.getDate());
       const keepRel = (newDate === origStepDate && relWord) ? relWord : '';
@@ -588,7 +632,8 @@ function mutateMiscInlineStepInRecord(m, item, next) {
       const wsAfter = trailingWs && trailingWs.indexOf('\n') !== -1 ? trailingWs : ' ';
       return arrows + ' ' + keepRel + dateOut + timeOut + wsAfter;
     });
-    if (origStepDate === m.date) {
+    if (origStepDate === prevBaseDate) {
+      m.date = newDate;
       m.startTime = newSt;
       m.endTime = newSt ? newEt : '';
     }
@@ -906,21 +951,32 @@ function enqueueSyncOp(entityKey, action, payload, tempId) {
     const prev = SYNC_ENGINE.queue[existingIdx];
     const isStillNew = Boolean(prev.tempId);
     const idPart = entityKey.split(':').slice(1).join(':');
+    let coalesced = false;
 
-    if (entityKey.indexOf('task:') === 0 && (prev.action === 'saveTask' || action === 'saveTask' || isStillNew)) {
+    if (entityKey.indexOf('task:') === 0) {
       const mergedTask = buildSaveTaskPayloadFromState(idPart, isStillNew);
       if (mergedTask) {
         prev.action = 'saveTask';
         prev.payload = mergedTask;
+        coalesced = true;
       }
-    } else if (entityKey.indexOf('misc:') === 0 && (prev.action === 'saveMisc' || action === 'saveMisc' || isStillNew)) {
+    } else if (entityKey.indexOf('misc:') === 0) {
       const mergedMisc = buildSaveMiscPayloadFromState(idPart, isStillNew);
       if (mergedMisc) {
         prev.action = 'saveMisc';
         prev.payload = mergedMisc;
+        coalesced = true;
       }
     } else if (prev.action === action) {
       prev.payload = Object.assign({}, prev.payload, payload);
+      coalesced = true;
+    }
+
+    if (coalesced) {
+      // Remove any trailing duplicate entries for the same entityKey so stale ops never replay out of order
+      SYNC_ENGINE.queue = SYNC_ENGINE.queue.filter(function (op, idx) {
+        return idx === existingIdx || op.entityKey !== entityKey;
+      });
     } else {
       SYNC_ENGINE.seqCounter += 1;
       SYNC_ENGINE.queue.push({
@@ -967,12 +1023,20 @@ function flushSyncQueueNow() {
   });
 }
 
-function notifyQueueDrained() {
-  if (hasPendingSyncWork()) return;
+function notifyQueueDrained(forceResolve) {
+  if (!forceResolve && hasPendingSyncWork()) return;
   while (SYNC_ENGINE.drainWaiters.length) {
     const fn = SYNC_ENGINE.drainWaiters.shift();
     try { fn(); } catch (e) {}
   }
+}
+
+function isPermanentSyncOpError(msg) {
+  const s = String(msg || '');
+  return s.indexOf('찾을 수 없습니다') !== -1 ||
+         s.indexOf('누락되었습니다') !== -1 ||
+         s.indexOf('지원하지 않는') !== -1 ||
+         s.indexOf('변경할 날짜가 필요합니다') !== -1;
 }
 
 function translateSingleOpForServer(op) {
@@ -998,17 +1062,18 @@ function translateSingleOpForServer(op) {
 async function processSyncQueue() {
   if (SYNC_ENGINE.flushing) return;
   if (!SYNC_ENGINE.queue.length) {
-    notifyQueueDrained();
+    notifyQueueDrained(true);
     return;
   }
 
   SYNC_ENGINE.flushing = true;
   updateSyncPillFromQueue();
+  let forceSinglePass = false;
 
   try {
     while (SYNC_ENGINE.queue.length > 0) {
       // Path A: Code.gs v5.5+ Batch Transaction (sends up to 25 rapid edits in ONE fast call!)
-      const canBatch = !SYNC_ENGINE.noBatchSupport &&
+      const canBatch = !forceSinglePass && !SYNC_ENGINE.noBatchSupport &&
         (SYNC_ENGINE.queue.length > 1 || SYNC_ENGINE.queue[0].action !== 'saveLog');
 
       if (canBatch && SYNC_ENGINE.queue.every(function (x) { return x.action !== 'saveLog'; })) {
@@ -1025,6 +1090,9 @@ async function processSyncQueue() {
               remapTempIdInClientState(oldId, res.idRemap[oldId]);
             });
           }
+          if (res && Array.isArray(res.skipped) && res.skipped.length) {
+            showToast('시트에서 삭제된 항목 변경을 건너뛰었습니다: ' + res.skipped[0].error, 'err');
+          }
           if (res && res.syncedAt && STATE.data) STATE.data.syncedAt = res.syncedAt;
           saveBootCache(STATE.data);
           updateSyncPillFromQueue();
@@ -1033,12 +1101,19 @@ async function processSyncQueue() {
           SYNC_ENGINE.inFlightCount = 0;
           const bMsg = String(batchErr && batchErr.message ? batchErr.message : batchErr);
           if (bMsg.indexOf('알 수 없는 API action') !== -1) {
-            // Backend is v5.4 or v5.3 -> latch noBatchSupport and replay sequentially without losing anything!
             SYNC_ENGINE.noBatchSupport = true;
             SYNC_ENGINE.queue = batch.concat(SYNC_ENGINE.queue);
             savePersistedQueue();
+          } else if (isPermanentSyncOpError(bMsg) && batch.length > 1) {
+            // Isolate only the single invalid row op by replaying this batch one-by-one
+            forceSinglePass = true;
+            SYNC_ENGINE.queue = batch.concat(SYNC_ENGINE.queue);
+            savePersistedQueue();
+          } else if (isPermanentSyncOpError(bMsg) && batch.length === 1) {
+            savePersistedQueue();
+            showToast('시트에서 삭제된 항목 변경을 건너뛰었습니다: ' + bMsg, 'err');
+            continue;
           } else {
-            // Network/auth failure: preserve batch at head of queue for retry
             SYNC_ENGINE.queue = batch.concat(SYNC_ENGINE.queue);
             savePersistedQueue();
             throw batchErr;
@@ -1046,7 +1121,7 @@ async function processSyncQueue() {
         }
       }
 
-      // Path B: Sequential FIFO Execution (for v5.3 / v5.4 servers or saveLog)
+      // Path B: Sequential FIFO Execution
       const op = SYNC_ENGINE.queue.shift();
       SYNC_ENGINE.inFlightCount = 1;
       savePersistedQueue();
@@ -1072,13 +1147,17 @@ async function processSyncQueue() {
         const sMsg = String(singleErr && singleErr.message ? singleErr.message : singleErr);
         if (sMsg.indexOf('알 수 없는 API action') !== -1 && op.action === 'updateSchedule' && !SYNC_ENGINE.noSchedSupport) {
           SYNC_ENGINE.noSchedSupport = true;
-          if ( op.payload && op.payload.kind === 'gcal' ) {
-            showToast('구글 캘린더 일정 이동은 Code.gs v5.5 배포 후 활성화됩니다.', 'err');
+          if (op.payload && op.payload.kind === 'gcal') {
+            showToast('구글 캘린더 일정 이동은 Code.gs v5.7 배포 후 활성화됩니다.', 'err');
           } else {
             SYNC_ENGINE.queue.unshift(op);
             savePersistedQueue();
             continue;
           }
+        } else if (isPermanentSyncOpError(sMsg)) {
+          savePersistedQueue();
+          showToast('시트에서 삭제된 항목 변경을 건너뛰었습니다: ' + sMsg, 'err');
+          continue;
         } else {
           SYNC_ENGINE.queue.unshift(op);
           savePersistedQueue();
@@ -1096,9 +1175,16 @@ async function processSyncQueue() {
     SYNC_ENGINE.inFlightCount = 0;
     if (SYNC_ENGINE.queue.length === 0) {
       updateSyncPillFromQueue();
-      notifyQueueDrained();
     }
+    // Always wake any flushSyncQueueNow awaiters so UI refresh never deadlocks
+    notifyQueueDrained(true);
   }
+}
+
+if (typeof window !== 'undefined' && window.addEventListener) {
+  window.addEventListener('online', function () {
+    if (SYNC_ENGINE.queue.length > 0) scheduleSyncFlush(150);
+  });
 }
 
 /* ==========================================================================
@@ -1463,6 +1549,10 @@ function getCalPxPer10Min() {
   return STATE.calZoom === 'wide' ? 30 : (STATE.calZoom === 'compact' ? 15 : 22);
 }
 
+function isMobileCalViewport() {
+  return typeof window !== 'undefined' && window.innerWidth < 768;
+}
+
 function getUnifiedCalItems(ignoreFilters) {
   const d = STATE.data;
   if (!d) return [];
@@ -1501,6 +1591,7 @@ function getUnifiedCalItems(ignoreFilters) {
         badge: t.projectId,
         title: '[' + t.projectId + '] ' + t.name,
         shortTitle: t.name,
+        mobileTitle: t.name,
         sub: t.projectName || t.phase || '',
         status: isDelay ? '지연' : t.status,
         isDone: isDone,
@@ -1560,6 +1651,7 @@ function getUnifiedCalItems(ignoreFilters) {
             badge: m.category,
             title: '[' + m.category + '] ' + shortTitle,
             shortTitle: shortTitle,
+            mobileTitle: detailLine,
             sub: subStr,
             status: m.status,
             isDone: isDone,
@@ -1596,6 +1688,7 @@ function getUnifiedCalItems(ignoreFilters) {
           badge: m.category,
           title: '[' + m.category + '] ' + line1,
           shortTitle: line1,
+          mobileTitle: line1,
           sub: subStr,
           status: m.status,
           isDone: isDone,
@@ -1635,6 +1728,7 @@ function getUnifiedCalItems(ignoreFilters) {
         badge: '캘린더',
         title: ev.title,
         shortTitle: ev.title,
+        mobileTitle: ev.title,
         sub: ev.location || '구글 캘린더 일정',
         status: '일정',
         isDone: false,
@@ -1863,9 +1957,47 @@ function toggleCalSource(srcKey) {
   render(true);
 }
 
+function toggleCalMobileFit() {
+  STATE.calMobileFit = !STATE.calMobileFit;
+  render(true);
+}
+
 function toggleCalShowAllArrows() {
   STATE.calShowAllArrows = !STATE.calShowAllArrows;
+  if (!STATE.calShowAllArrows) STATE.calHoverChainId = '';
   render(true);
+}
+
+function focusChainOnMobile(chainId) {
+  if (!chainId) return;
+  STATE.calHoverChainId = (STATE.calHoverChainId === chainId) ? '' : chainId;
+  render(true);
+}
+
+function selectCalMonthDay(ymd, specificChainId) {
+  if (!ymd) return;
+  STATE.calDate = ymd;
+  if (specificChainId !== undefined) {
+    STATE.calHoverChainId = specificChainId || '';
+  } else {
+    const dayItems = getItemsForDay(getUnifiedCalItems(false), ymd);
+    const chained = dayItems.find(function (it) { return Boolean(it.chainId); });
+    STATE.calHoverChainId = chained ? chained.chainId : '';
+  }
+  render(true);
+}
+
+function onCalDayNumClick(ymd) {
+  if (isMobileCalViewport() && STATE.calMobileFit && STATE.calView === 'month') {
+    const curSel = STATE.calDate || STATE.data.today;
+    if (curSel === ymd) {
+      openCalendarAtDate(ymd, 'day');
+    } else {
+      selectCalMonthDay(ymd);
+    }
+    return;
+  }
+  openCalendarAtDate(ymd, 'day');
 }
 
 function toggleCalLinkMode(forceOff) {
@@ -1940,19 +2072,24 @@ function handleCalLinkModeClick(uid) {
     return;
   }
 
-  // Prevent immediate 2-node reverse loop
-  let srcEntity = null;
-  if (src.kind === 'task') {
-    srcEntity = STATE.data.tasks.find(function (x) { return x.id === src.baseId; });
-  } else if (src.kind === 'misc') {
-    srcEntity = STATE.data.miscList.find(function (x) { return x.id === src.baseId; });
-  }
-  if (srcEntity && (srcEntity.prevId === clicked.baseUid || srcEntity.prevId === clicked.baseId)) {
-    srcEntity.prevId = '';
-    if (src.kind === 'task') {
-      enqueueSyncOp('task:' + srcEntity.id, 'saveTask', buildSaveTaskPayloadFromState(srcEntity.id, false));
+  // Prevent cycles across any depth (walk downstream from clicked)
+  const downstreamOfClicked = getDownstreamBaseUids(clicked.baseUid);
+  if (downstreamOfClicked[srcRef]) {
+    // Direct 2-node reverse link: swap cleanly; deeper loop: block with clear toast
+    let srcEntity = null;
+    if (src.kind === 'task') srcEntity = STATE.data.tasks.find(function (x) { return x.id === src.baseId; });
+    else if (src.kind === 'misc') srcEntity = STATE.data.miscList.find(function (x) { return x.id === src.baseId; });
+
+    if (srcEntity && (srcEntity.prevId === clicked.baseUid || srcEntity.prevId === clicked.baseId)) {
+      srcEntity.prevId = '';
+      if (src.kind === 'task') {
+        enqueueSyncOp('task:' + srcEntity.id, 'saveTask', buildSaveTaskPayloadFromState(srcEntity.id, false));
+      } else {
+        enqueueSyncOp('misc:' + srcEntity.id, 'saveMisc', buildSaveMiscPayloadFromState(srcEntity.id, false));
+      }
     } else {
-      enqueueSyncOp('misc:' + srcEntity.id, 'saveMisc', buildSaveMiscPayloadFromState(srcEntity.id, false));
+      showToast('순환 연결(무한 루프)이 발생하므로 이 방향으로는 연결할 수 없습니다.', 'err');
+      return;
     }
   }
 
@@ -1985,14 +2122,18 @@ function renderCalendar() {
   const allItems = getUnifiedCalItems(false);
   const chainCnt = STATE._calChainCount || 0;
 
-  let periodTitle = '';
+  let periodTitleDesktop = '';
+  let periodTitleMobile = '';
   if (STATE.calView === 'month') {
-    periodTitle = curObj.getFullYear() + '년 ' + (curObj.getMonth() + 1) + '월';
+    periodTitleDesktop = curObj.getFullYear() + '년 ' + (curObj.getMonth() + 1) + '월';
+    periodTitleMobile = curObj.getFullYear() + '.' + String(curObj.getMonth() + 1).padStart(2, '0');
   } else if (STATE.calView === 'week') {
     const wDays = getWeekDaysSunToSat(curYMD);
-    periodTitle = shortMD(wDays[0]) + '(일) ~ ' + shortMD(wDays[6]) + '(토)';
+    periodTitleDesktop = shortMD(wDays[0]) + '(일) ~ ' + shortMD(wDays[6]) + '(토)';
+    periodTitleMobile = shortMD(wDays[0]) + '~' + shortMD(wDays[6]);
   } else {
-    periodTitle = curYMD + ' (' + dowKr(curYMD) + ')';
+    periodTitleDesktop = curYMD + ' (' + dowKr(curYMD) + ')';
+    periodTitleMobile = (curObj.getMonth() + 1) + '.' + curObj.getDate() + ' (' + dowKr(curYMD) + ')';
   }
 
   const tipText = STATE.calView === 'month'
@@ -2021,13 +2162,13 @@ function renderCalendar() {
     const srcItem = STATE.calLinkSourceUid ? findCalItemByUid(STATE.calLinkSourceUid) : null;
     linkBannerHtml = '<div class="cal-link-banner">' +
       (srcItem
-        ? '<div>🔗 <strong>선행 선택됨:</strong> [' + esc(shortMD(srcItem.startDate) + ' · ' + srcItem.shortTitle) + '] ➔ 이어질 <strong>후속(다음) 일정</strong>을 클릭하세요! <span style="font-weight:500;font-size:11.5px;">(이미 연결된 후속 일정을 클릭하면 해제)</span></div>' +
+        ? '<div>🔗 <strong>선행 선택됨:</strong> [' + esc(shortMD(srcItem.startDate) + ' · ' + srcItem.shortTitle) + '] ➔ 이어질 <strong>후속(다음) 일정</strong>을 선택하세요!</div>' +
           '<div style="display:flex;gap:6px;">' +
             '<button type="button" class="btn btn-xs" onclick="resetCalLinkSource()">다시 선택</button>' +
-            '<button type="button" class="btn btn-xs btn-primary" onclick="toggleCalLinkMode(true)">연결 종료</button>' +
+            '<button type="button" class="btn btn-xs btn-primary" onclick="toggleCalLinkMode(true)">종료</button>' +
           '</div>'
-        : '<div>🔗 <strong>일정 화살표 연결 모드:</strong> ① 먼저 <strong>선행(이전) 일정</strong>을 클릭한 뒤, ② 이어질 <strong>후속(다음) 일정</strong>을 클릭하세요.</div>' +
-          '<button type="button" class="btn btn-xs" onclick="toggleCalLinkMode(true)">취소 / 닫기</button>') +
+        : '<div>🔗 <strong>화살표 연결 모드:</strong> ① 먼저 <strong>선행(이전) 일정</strong>을 선택한 뒤, ② 이어질 <strong>후속(다음) 일정</strong>을 선택하세요.</div>' +
+          '<button type="button" class="btn btn-xs" onclick="toggleCalLinkMode(true)">닫기</button>') +
     '</div>';
   }
 
@@ -2035,35 +2176,61 @@ function renderCalendar() {
     ? renderCalendarMonth(curObj, allItems)
     : renderCalendarTimeGrid(STATE.calView === 'week' ? getWeekDaysSunToSat(curYMD) : [curYMD], allItems);
 
-  const arrowBtnLabel = STATE.calShowAllArrows
+  const arrowBtnDesktop = STATE.calShowAllArrows
     ? ('🏹 화살표 보기 ON' + (chainCnt ? ' (' + chainCnt + ')' : ''))
     : ('🏹 화살표 보기' + (chainCnt ? ' (' + chainCnt + ')' : ''));
+  const arrowBtnMobile = (STATE.calShowAllArrows ? '🏹 화살표 ON' : '🏹 화살표') + (chainCnt ? ' ' + chainCnt : '');
+
+  const mobileFitChipHtml = (STATE.calView === 'month' || STATE.calView === 'week')
+    ? '<button type="button" id="btnCalMobileFit" class="cal-src-chip cal-only-mobile ' + (STATE.calMobileFit ? 'on-task' : '') + '" onclick="toggleCalMobileFit()" title="모바일 한 화면 7일 맞춤 / 가로 확대 전환">' +
+        (STATE.calMobileFit ? '📱 한눈에' : '🔍 크게보기') +
+      '</button>'
+    : '';
+
+  const mobileTimeQuickChips = (STATE.calView === 'day' || STATE.calView === 'week')
+    ? '<button type="button" class="cal-src-chip cal-only-mobile" onclick="jumpCalToHour(8)">⏰ 08시</button>' +
+      '<button type="button" class="cal-src-chip cal-only-mobile" onclick="jumpCalToHour(13)">⏰ 13시</button>' +
+      '<button type="button" class="cal-src-chip cal-only-mobile ' + (STATE.calZoom === 'wide' ? 'on-task' : '') + '" onclick="STATE.calZoom=(STATE.calZoom===\'wide\'?\'normal\':\'wide\');render(true)">' + (STATE.calZoom === 'wide' ? '🔍 정밀확대중' : '🔍 10분확대') + '</button>'
+    : '<button type="button" class="cal-src-chip cal-only-mobile" onclick="runCalendarSync()">🔄 캘린더동기화</button>';
 
   return '' +
     '<div class="cal-toolbar">' +
-      '<div class="seg-tabs">' +
-        '<button type="button" id="btnCalViewMonth" class="' + (STATE.calView === 'month' ? 'active' : '') + '" onclick="setCalView(\'month\')">월간</button>' +
-        '<button type="button" id="btnCalViewWeek" class="' + (STATE.calView === 'week' ? 'active' : '') + '" onclick="setCalView(\'week\')">주간</button>' +
-        '<button type="button" id="btnCalViewDay" class="' + (STATE.calView === 'day' ? 'active' : '') + '" onclick="setCalView(\'day\')">일간 (10분)</button>' +
-      '</div>' +
       '<div class="cal-nav-group">' +
-        '<button type="button" class="btn btn-sm" onclick="shiftCalPeriod(-1)">◀</button>' +
-        '<div class="cal-period-title tabular">' + esc(periodTitle) + '</div>' +
-        '<button type="button" class="btn btn-sm" onclick="shiftCalPeriod(1)">▶</button>' +
+        '<button type="button" class="btn btn-sm" onclick="shiftCalPeriod(-1)" aria-label="이전 기간">◀</button>' +
+        '<label class="cal-title-picker-wrap" title="눌러서 원하는 날짜로 바로 이동">' +
+          '<span class="cal-period-title tabular cal-hide-mobile">' + esc(periodTitleDesktop) + '</span>' +
+          '<span class="cal-period-title tabular cal-only-mobile">' + esc(periodTitleMobile) + ' <span style="font-size:10px;opacity:0.6;">▾</span></span>' +
+          '<input type="date" class="cal-title-date-overlay" aria-label="날짜 바로가기" value="' + esc(curYMD) + '" onchange="if(this.value){STATE.calDate=this.value;render(true);}">' +
+        '</label>' +
+        '<button type="button" class="btn btn-sm" onclick="shiftCalPeriod(1)" aria-label="다음 기간">▶</button>' +
         '<button type="button" class="btn btn-sm btn-soft" onclick="jumpCalToday()">오늘</button>' +
-        '<input type="date" class="input cal-date-picker tabular" aria-label="날짜 바로가기" value="' + esc(curYMD) + '" onchange="if(this.value){STATE.calDate=this.value;render(true);}">' +
+        '<input type="date" class="input cal-date-picker tabular cal-hide-mobile" aria-label="날짜 선택" value="' + esc(curYMD) + '" onchange="if(this.value){STATE.calDate=this.value;render(true);}">' +
+      '</div>' +
+      '<div class="seg-tabs cal-view-tabs">' +
+        '<button type="button" id="btnCalViewMonth" class="' + (STATE.calView === 'month' ? 'active' : '') + '" onclick="setCalView(\'month\')"><span class="cal-hide-mobile">월간</span><span class="cal-only-mobile">월</span></button>' +
+        '<button type="button" id="btnCalViewWeek" class="' + (STATE.calView === 'week' ? 'active' : '') + '" onclick="setCalView(\'week\')"><span class="cal-hide-mobile">주간</span><span class="cal-only-mobile">주</span></button>' +
+        '<button type="button" id="btnCalViewDay" class="' + (STATE.calView === 'day' ? 'active' : '') + '" onclick="setCalView(\'day\')"><span class="cal-hide-mobile">일간 (10분)</span><span class="cal-only-mobile">일·10분</span></button>' +
       '</div>' +
     '</div>' +
     '<div class="cal-subbar">' +
       '<div class="chip-row">' +
-        '<button type="button" class="cal-src-chip ' + (STATE.calSources.task ? 'on-task' : '') + '" onclick="toggleCalSource(\'task\')">📌 프로젝트 작업</button>' +
-        '<button type="button" class="cal-src-chip ' + (STATE.calSources.misc ? 'on-misc' : '') + '" onclick="toggleCalSource(\'misc\')">🧰 잡무·구매기록</button>' +
-        '<button type="button" class="cal-src-chip ' + (STATE.calSources.gcal ? 'on-gcal' : '') + '" onclick="toggleCalSource(\'gcal\')">📅 구글캘린더</button>' +
-        '<button type="button" class="cal-src-chip ' + (STATE.calHideDone ? 'on-filter' : '') + '" onclick="STATE.calHideDone=!STATE.calHideDone;render(true)">' + (STATE.calHideDone ? '✓ 미완료만 표시중' : '완료 포함 전체') + '</button>' +
-        '<button type="button" id="btnCalToggleArrows" class="cal-src-chip ' + (STATE.calShowAllArrows ? 'on-task' : '') + '" onclick="toggleCalShowAllArrows()" title="연속 일정 간의 흐름 화살표를 항상 표시하거나 호버 시에만 표시합니다">' + esc(arrowBtnLabel) + '</button>' +
-        '<button type="button" id="btnCalLinkMode" class="cal-src-chip ' + (STATE.calLinkMode ? 'on-filter' : '') + '" onclick="toggleCalLinkMode()" title="두 일정을 클릭하여 선행 ➔ 후속 화살표로 연결합니다">' + (STATE.calLinkMode ? '🔗 연결 모드중' : '🔗 일정 연결') + '</button>' +
+        '<button type="button" class="cal-src-chip on-filter cal-only-mobile" onclick="openQuickCalCreateModal(\'' + esc(curYMD) + '\', \'\', \'\')">+ 추가</button>' +
+        mobileFitChipHtml +
+        '<button type="button" id="btnCalToggleArrows" class="cal-src-chip ' + (STATE.calShowAllArrows ? 'on-task' : '') + '" onclick="toggleCalShowAllArrows()" title="연속 일정 간의 흐름 화살표를 항상 표시하거나 호버 시에만 표시합니다">' +
+          '<span class="cal-hide-mobile">' + esc(arrowBtnDesktop) + '</span>' +
+          '<span class="cal-only-mobile">' + esc(arrowBtnMobile) + '</span>' +
+        '</button>' +
+        '<button type="button" id="btnCalLinkMode" class="cal-src-chip ' + (STATE.calLinkMode ? 'on-filter' : '') + '" onclick="toggleCalLinkMode()" title="두 일정을 클릭하여 선행 ➔ 후속 화살표로 연결합니다">' +
+          '<span class="cal-hide-mobile">' + (STATE.calLinkMode ? '🔗 연결 모드중' : '🔗 일정 연결') + '</span>' +
+          '<span class="cal-only-mobile">' + (STATE.calLinkMode ? '🔗 연결중' : '🔗 연결') + '</span>' +
+        '</button>' +
+        '<button type="button" class="cal-src-chip ' + (STATE.calSources.task ? 'on-task' : '') + '" onclick="toggleCalSource(\'task\')"><span class="cal-hide-mobile">📌 프로젝트 작업</span><span class="cal-only-mobile">📌 작업</span></button>' +
+        '<button type="button" class="cal-src-chip ' + (STATE.calSources.misc ? 'on-misc' : '') + '" onclick="toggleCalSource(\'misc\')"><span class="cal-hide-mobile">🧰 잡무·구매기록</span><span class="cal-only-mobile">🧰 잡무</span></button>' +
+        '<button type="button" class="cal-src-chip ' + (STATE.calSources.gcal ? 'on-gcal' : '') + '" onclick="toggleCalSource(\'gcal\')"><span class="cal-hide-mobile">📅 구글캘린더</span><span class="cal-only-mobile">📅 구글</span></button>' +
+        '<button type="button" class="cal-src-chip ' + (STATE.calHideDone ? 'on-filter' : '') + '" onclick="STATE.calHideDone=!STATE.calHideDone;render(true)">' + (STATE.calHideDone ? '✓ 미완료만' : '완료포함') + '</button>' +
+        mobileTimeQuickChips +
       '</div>' +
-      '<button type="button" class="btn btn-sm btn-primary" onclick="openQuickCalCreateModal(\'' + esc(curYMD) + '\', \'\', \'\')">+ 일정 추가</button>' +
+      '<button type="button" class="btn btn-sm btn-primary cal-hide-mobile" onclick="openQuickCalCreateModal(\'' + esc(curYMD) + '\', \'\', \'\')">+ 일정 추가</button>' +
     '</div>' +
     linkBannerHtml +
     '<div class="cal-tip-strip">' +
@@ -2090,31 +2257,85 @@ function renderCalChipHtml(it, onDate) {
   const timeBadge = it.isTimed
     ? '<span class="cal-chip-time tabular">' + esc(it.startTime + (it.endTime ? '~' + it.endTime : '')) + '</span>'
     : (multiSpan ? '<span class="cal-chip-time tabular">' + esc(shortMD(it.startDate) + '~' + shortMD(it.endDate)) + '</span>' : '');
-  const chainBadge = (it.chainTotal && it.chainTotal >= 2)
+  const hasChain = Boolean(it.chainTotal && it.chainTotal >= 2);
+  const chainBadge = hasChain
     ? '<span class="cal-chain-pill tabular">🔗 ' + it.chainStep + '/' + it.chainTotal + '</span>'
     : '';
+  const miniChainDot = hasChain ? '<span class="cal-mini-chain-dot" aria-hidden="true"></span>' : '';
   const dayNav = renderDayChainNavPills(it, onDate);
   const extraCls =
     (STATE.calLinkMode && STATE.calLinkSourceUid === it.uid ? ' cal-link-src' : '') +
     (STATE.calHoverChainId && it.chainId === STATE.calHoverChainId ? ' cal-chain-focus' : '');
+  const fullLabel = it.kind === 'task' ? ('[' + it.badge + '] ' + it.shortTitle) : it.shortTitle;
+  const compactLabel = it.mobileTitle || it.shortTitle;
 
   return '<div class="cal-chip ' + it.tone + extraCls + '" ' +
     'data-cal-chip-uid="' + esc(it.uid) + '" ' +
     'data-cal-on-date="' + esc(onDate) + '" ' +
     (it.chainId ? 'data-chain-id="' + esc(it.chainId) + '" ' : '') +
-    'title="' + esc(it.icon + ' ' + it.title + (it.isTimed ? ' (' + it.startTime + '~' + it.endTime + ')' : '') + (it.chainTotal >= 2 ? ' [연속 ' + it.chainStep + '/' + it.chainTotal + '단계]' : '') + ' — 드래그하여 이동 / 클릭하여 상세·수정') + '">' +
+    'title="' + esc(it.icon + ' ' + it.title + (it.isTimed ? ' (' + it.startTime + '~' + it.endTime + ')' : '') + (hasChain ? ' [연속 ' + it.chainStep + '/' + it.chainTotal + '단계]' : '') + ' — 드래그하여 이동 / 클릭하여 상세·수정') + '">' +
       '<span class="cal-chip-grip" aria-hidden="true">⋮⋮</span>' +
-      '<span>' + it.icon + '</span>' +
+      '<span class="cal-chip-ico">' + it.icon + '</span>' +
       chainBadge +
       timeBadge +
-      '<span class="cal-chip-txt">' + esc(it.kind === 'task' ? '[' + it.badge + '] ' + it.shortTitle : it.shortTitle) + '</span>' +
+      miniChainDot +
+      '<span class="cal-chip-txt cal-txt-full">' + esc(fullLabel) + '</span>' +
+      '<span class="cal-chip-txt cal-txt-compact">' + esc(compactLabel) + '</span>' +
       dayNav +
     '</div>';
+}
+
+function renderMobileSelectedDayPanel(selYMD, allItems) {
+  const dt = parseYMD(selYMD) || new Date();
+  const isToday = selYMD === STATE.data.today;
+  const dayItems = getItemsForDay(allItems, selYMD);
+  const dateHeader = (dt.getMonth() + 1) + '월 ' + dt.getDate() + '일 (' + dowKr(selYMD) + ')';
+
+  const cardsHtml = dayItems.length ? dayItems.map(function (it) {
+    const timeLbl = it.isTimed
+      ? (it.startTime + (it.endTime ? '~' + it.endTime : ''))
+      : (it.startDate !== it.endDate ? (shortMD(it.startDate) + '~' + shortMD(it.endDate)) : '종일');
+    const hasChain = Boolean(it.chainTotal && it.chainTotal >= 2);
+    const isFocusedChain = hasChain && STATE.calHoverChainId === it.chainId;
+    const clickExpr = STATE.calLinkMode
+      ? 'handleCalLinkModeClick(\'' + esc(it.uid) + '\')'
+      : 'openCalItemModal(\'' + esc(it.uid) + '\')';
+
+    return '<div class="cal-mdp-card kind-' + esc(it.kind) + (it.isDone ? ' is-done' : '') + (STATE.calLinkMode && STATE.calLinkSourceUid === it.uid ? ' cal-link-src' : '') + '" onclick="' + clickExpr + '">' +
+      '<span class="cal-mdp-time tabular">' + esc(timeLbl) + '</span>' +
+      '<div class="cal-mdp-body">' +
+        '<div class="cal-mdp-item-title" style="' + (it.isDone ? 'text-decoration:line-through;' : '') + '">' + it.icon + ' ' + esc(it.title) + '</div>' +
+        '<div class="cal-mdp-meta">' +
+          '<span class="pill ' + statusPillClass(it.status) + '">' + esc(it.status) + '</span>' +
+          (it.sub ? '<span>' + esc(it.sub) + '</span>' : '') +
+          (hasChain
+            ? '<button type="button" class="btn btn-xs ' + (isFocusedChain ? 'btn-primary' : 'btn-soft') + ' tabular" style="padding:1px 7px;font-size:10.5px;" onclick="event.stopPropagation();focusChainOnMobile(\'' + esc(it.chainId) + '\')">🏹 연속 ' + it.chainStep + '/' + it.chainTotal + '단계</button>'
+            : '') +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  }).join('') : '<div class="empty-box" style="padding:14px 8px;font-size:12.5px;">선택한 날짜에 일정이 없습니다. 우측 상단 <strong>[+ 추가]</strong>로 새 일정을 등록하세요.</div>';
+
+  return '<div class="cal-mobile-day-panel" id="calMobileDayPanel">' +
+    '<div class="cal-mdp-head">' +
+      '<div class="cal-mdp-title tabular">' +
+        '<span>📅 ' + esc(dateHeader) + '</span>' +
+        (isToday ? '<span class="pill pill-delay" style="font-size:10.5px;">오늘</span>' : '') +
+        '<span class="pill pill-cat tabular" style="font-size:10.5px;">' + dayItems.length + '건</span>' +
+      '</div>' +
+      '<div style="display:flex;gap:5px;">' +
+        '<button type="button" class="btn btn-xs btn-soft" onclick="openCalendarAtDate(\'' + esc(selYMD) + '\',\'day\')">⏱ 10분 시간표</button>' +
+        '<button type="button" class="btn btn-xs btn-primary" onclick="openQuickCalCreateModal(\'' + esc(selYMD) + '\',\'\',\'\')">+ 추가</button>' +
+      '</div>' +
+    '</div>' +
+    '<div class="cal-mdp-list">' + cardsHtml + '</div>' +
+  '</div>';
 }
 
 function renderCalendarMonth(curObj, allItems) {
   const year = curObj.getFullYear();
   const month = curObj.getMonth();
+  const selYMD = STATE.calDate || STATE.data.today;
   const firstDay = new Date(year, month, 1);
   const startYMD = addDays(toYMD(firstDay), -firstDay.getDay());
   const lastDay = new Date(year, month + 1, 0);
@@ -2133,14 +2354,15 @@ function renderCalendarMonth(curObj, allItems) {
     const dt = parseYMD(ymd);
     const isOther = dt.getMonth() !== month;
     const isToday = ymd === STATE.data.today;
+    const isSelected = ymd === selYMD;
     const dow = dt.getDay();
     const numCls = dow === 0 ? ' sun' : (dow === 6 ? ' sat' : '');
     const dayItems = getItemsForDay(allItems, ymd);
 
     cells.push(
-      '<div class="cal-day-cell' + (isOther ? ' other-month' : '') + (isToday ? ' is-today' : '') + '" data-cal-month-date="' + esc(ymd) + '">' +
+      '<div class="cal-day-cell' + (isOther ? ' other-month' : '') + (isToday ? ' is-today' : '') + (isSelected ? ' is-selected' : '') + '" data-cal-month-date="' + esc(ymd) + '">' +
         '<div class="cal-day-hdr">' +
-          '<button type="button" class="cal-day-num tabular' + numCls + '" onclick="openCalendarAtDate(\'' + esc(ymd) + '\',\'day\')" title="' + esc(ymd) + ' 일간(10분) 시간표 보기">' +
+          '<button type="button" class="cal-day-num tabular' + numCls + '" onclick="onCalDayNumClick(\'' + esc(ymd) + '\')" title="' + esc(ymd) + ' 선택 / 일간(10분) 시간표 보기">' +
             (dt.getDate() === 1 || i === 0 ? (dt.getMonth() + 1) + '/' + dt.getDate() : dt.getDate()) +
           '</button>' +
           '<button type="button" class="cal-day-add" onclick="openQuickCalCreateModal(\'' + esc(ymd) + '\',\'\',\'\')" title="' + esc(ymd) + '에 새 일정 추가">+</button>' +
@@ -2151,6 +2373,7 @@ function renderCalendarMonth(curObj, allItems) {
   }
 
   const stageCls = 'cal-month-inner' +
+    (STATE.calMobileFit ? ' is-mobile-fit' : '') +
     (STATE.calLinkMode ? ' cal-link-mode' : '') +
     (STATE.calHoverChainId ? ' cal-has-focus' : '');
 
@@ -2161,7 +2384,33 @@ function renderCalendarMonth(curObj, allItems) {
         '<div class="cal-month-grid">' + cells.join('') + '</div>' +
         '<svg class="cal-arrow-svg" id="calArrowSvg" aria-hidden="true"></svg>' +
       '</div>' +
-    '</div>';
+    '</div>' +
+    renderMobileSelectedDayPanel(selYMD, allItems);
+}
+
+function renderDayQuickWeekStrip(curYMD, allItems) {
+  const wDays = getWeekDaysSunToSat(curYMD);
+  return '<div class="cal-day-weekstrip">' + wDays.map(function (ymd) {
+    const dt = parseYMD(ymd);
+    const dow = dt.getDay();
+    const isToday = ymd === STATE.data.today;
+    const isActive = ymd === curYMD;
+    const dowCls = dow === 0 ? ' sun' : (dow === 6 ? ' sat' : '');
+    const dItems = getItemsForDay(allItems, ymd);
+    const hasTask = dItems.some(function (x) { return x.kind === 'task'; });
+    const hasMisc = dItems.some(function (x) { return x.kind === 'misc'; });
+    const hasGcal = dItems.some(function (x) { return x.kind === 'gcal'; });
+
+    return '<button type="button" class="cal-ws-btn' + (isToday ? ' is-today' : '') + (isActive ? ' is-active' : '') + '" onclick="STATE.calDate=\'' + esc(ymd) + '\';render(true)">' +
+      '<span class="cal-ws-dow' + dowCls + '">' + dowKr(ymd) + '</span>' +
+      '<span class="cal-ws-num tabular">' + dt.getDate() + '</span>' +
+      '<span class="cal-ws-dots">' +
+        (hasTask ? '<span class="cal-ws-dot task"></span>' : '') +
+        (hasMisc ? '<span class="cal-ws-dot misc"></span>' : '') +
+        (hasGcal ? '<span class="cal-ws-dot gcal"></span>' : '') +
+      '</span>' +
+    '</button>';
+  }).join('') + '</div>';
 }
 
 function renderCalendarTimeGrid(daysList, allItems) {
@@ -2177,8 +2426,8 @@ function renderCalendarTimeGrid(daysList, allItems) {
     const isToday = ymd === STATE.data.today;
     const dowCls = dow === 0 ? ' sun' : (dow === 6 ? ' sat' : '');
     return '<div class="cal-tg-col-h' + (isToday ? ' is-today' : '') + '" onclick="openCalendarAtDate(\'' + esc(ymd) + '\',\'day\')" title="클릭하여 일간 10분 시간표로 보기">' +
-      '<div class="cal-tg-col-dow' + dowCls + '">' + dowKr(ymd) + '요일</div>' +
-      '<div class="cal-tg-col-date tabular">' + (isDay ? ymd : (dt.getMonth() + 1) + '/' + dt.getDate()) + (isToday ? ' · 오늘' : '') + '</div>' +
+      '<div class="cal-tg-col-dow' + dowCls + '">' + dowKr(ymd) + (isDay ? '요일' : '') + '</div>' +
+      '<div class="cal-tg-col-date tabular">' + (isDay ? ymd : (dt.getMonth() + 1) + '/' + dt.getDate()) + (isToday && isDay ? ' · 오늘' : '') + '</div>' +
     '</div>';
   }).join('');
 
@@ -2188,7 +2437,7 @@ function renderCalendarTimeGrid(daysList, allItems) {
     return '<div class="cal-allday-cell" data-cal-allday-date="' + esc(ymd) + '">' +
       (untimed.length
         ? untimed.map(function (it) { return renderCalChipHtml(it, ymd); }).join('')
-        : '<span class="cal-allday-empty">' + (isDay ? '시간 미배정(종일) 일정이 없습니다. 시간표에서 위로 끌어오면 종일로 전환됩니다.' : '종일 없음') + '</span>') +
+        : '<span class="cal-allday-empty">' + (isDay ? '종일 일정 없음 (시간표 블록을 위로 끌면 종일 전환)' : '-') + '</span>') +
     '</div>';
   }).join('');
 
@@ -2260,7 +2509,7 @@ function renderCalendarTimeGrid(daysList, allItems) {
             '<span>' + it.icon + ' <span class="js-ev-time">' + esc(it.startTime + ' ~ ' + it.endTime) + '</span>' + chainBadge + '</span>' +
             '<span style="display:inline-flex;gap:4px;align-items:center;">' + dayNav + (!isCompact ? '<span style="opacity:0.75;">' + esc(formatDurationKr(durMins)) + '</span>' : '') + '</span>' +
           '</div>' +
-          '<div class="cal-ev-title">' + esc(it.title) + '</div>' +
+          '<div class="cal-ev-title">' + esc(isDay ? it.title : (it.mobileTitle || it.shortTitle)) + '</div>' +
           (!isCompact && heightPx >= 62 && it.sub ? '<div class="cal-ev-sub">' + esc(it.sub) + '</div>' : '') +
           '<div class="cal-rz-handle bot" data-rz-dir="bot" title="하단 드래그: 종료시간 10분 단위 조절"><span class="cal-rz-bar"></span></div>' +
         '</div>';
@@ -2275,11 +2524,13 @@ function renderCalendarTimeGrid(daysList, allItems) {
       '</div>';
   }).join('');
 
-  const stageCls = 'cal-tg-inner ' + (isDay ? 'is-day' : 'is-week') +
+  const stageCls = 'cal-tg-inner ' + (isDay ? 'is-day' : ('is-week' + (STATE.calMobileFit ? ' is-mobile-fit' : ''))) +
     (STATE.calLinkMode ? ' cal-link-mode' : '') +
     (STATE.calHoverChainId ? ' cal-has-focus' : '');
 
-  return '' +
+  const weekStripHtml = isDay ? renderDayQuickWeekStrip(daysList[0], allItems) : '';
+
+  return weekStripHtml +
     '<div class="cal-tg-shell">' +
       '<div class="cal-tg-xscroll">' +
         '<div class="' + stageCls + '" id="calArrowStage">' +
@@ -2288,7 +2539,7 @@ function renderCalendarTimeGrid(daysList, allItems) {
             '<div class="cal-tg-cols-hdr" style="grid-template-columns:' + colTemplate + ';">' + colHeadersHtml + '</div>' +
           '</div>' +
           '<div class="cal-allday-row">' +
-            '<div class="cal-axis-gutter">종일 ·<br>미배정</div>' +
+            '<div class="cal-axis-gutter">종일</div>' +
             '<div class="cal-allday-cols" style="grid-template-columns:' + colTemplate + ';">' + allDayCellsHtml + '</div>' +
           '</div>' +
           '<div class="cal-tg-scroll" id="calTgScroll">' +
@@ -2304,6 +2555,8 @@ function renderCalendarTimeGrid(daysList, allItems) {
 }
 
 let CAL_ARROW_RAF = null;
+let CAL_STAGE_RO = null;
+
 function scheduleDrawCalendarArrows() {
   if (CAL_ARROW_RAF) return;
   CAL_ARROW_RAF = requestAnimationFrame(function () {
@@ -2327,6 +2580,7 @@ function setHoveredChainId(chainId) {
 }
 
 function computeCalArrowPath(fromR, toR, stageR) {
+  const isCompact = stageR.width > 0 && stageR.width < 520;
   const fLeft = fromR.left - stageR.left;
   const fRight = fromR.right - stageR.left;
   const fTop = fromR.top - stageR.top;
@@ -2337,52 +2591,53 @@ function computeCalArrowPath(fromR, toR, stageR) {
   const tLeft = toR.left - stageR.left;
   const tRight = toR.right - stageR.left;
   const tTop = toR.top - stageR.top;
-  const tBot = toR.bottom - stageR.top;
   const txC = tLeft + toR.width / 2;
   const tyC = tTop + toR.height / 2;
 
+  const sameColThresh = Math.min(24, Math.max(9, fromR.width * 0.42));
+
   // Case 1: Same column / same day stacked vertically
-  if (Math.abs(txC - fxC) < 26) {
+  if (Math.abs(txC - fxC) < sameColThresh) {
     if (tTop >= fBot - 4) {
       const x1 = fxC, y1 = fBot - 1;
       const x2 = txC, y2 = tTop + 1;
-      if (y2 - y1 < 18) {
-        const sx = Math.max(fRight, tRight) + 16;
-        return 'M ' + (fRight - 2).toFixed(1) + ' ' + fyC.toFixed(1) +
+      if (y2 - y1 < 16) {
+        const sx = Math.max(fRight, tRight) + (isCompact ? 9 : 16);
+        return 'M ' + (fRight - 1).toFixed(1) + ' ' + fyC.toFixed(1) +
                ' C ' + sx.toFixed(1) + ' ' + fyC.toFixed(1) + ', ' +
                        sx.toFixed(1) + ' ' + tyC.toFixed(1) + ', ' +
                        (tRight - 1).toFixed(1) + ' ' + tyC.toFixed(1);
       }
-      const dy = Math.max(18, (y2 - y1) * 0.45);
+      const dy = Math.max(14, (y2 - y1) * 0.45);
       return 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
              ' C ' + x1.toFixed(1) + ' ' + (y1 + dy).toFixed(1) + ', ' +
                      x2.toFixed(1) + ' ' + (y2 - dy).toFixed(1) + ', ' +
                      x2.toFixed(1) + ' ' + y2.toFixed(1);
     }
-    const sxUp = Math.max(fRight, tRight) + 16;
-    return 'M ' + (fRight - 2).toFixed(1) + ' ' + fyC.toFixed(1) +
+    const sxUp = Math.max(fRight, tRight) + (isCompact ? 9 : 16);
+    return 'M ' + (fRight - 1).toFixed(1) + ' ' + fyC.toFixed(1) +
            ' C ' + sxUp.toFixed(1) + ' ' + fyC.toFixed(1) + ', ' +
                    sxUp.toFixed(1) + ' ' + tyC.toFixed(1) + ', ' +
                    (tRight - 1).toFixed(1) + ' ' + tyC.toFixed(1);
   }
 
   // Case 2: Same week row moving right (adjacent or skipping days)
-  if (txC > fxC && Math.abs(tyC - fyC) < 34) {
+  if (txC > fxC && Math.abs(tyC - fyC) < (isCompact ? 24 : 34)) {
     const gap = tLeft - fRight;
-    const isAdjacent = (txC - fxC) < Math.max(fromR.width, toR.width) * 1.45;
-    if (isAdjacent && gap >= -4) {
-      const x1 = fRight - 3, y1 = fyC;
-      const x2 = tLeft + 2, y2 = tyC;
+    const isAdjacent = (txC - fxC) < Math.max(fromR.width, toR.width) * 1.48;
+    if (isAdjacent && gap >= -5) {
+      const x1 = fRight - (isCompact ? 1.5 : 3), y1 = fyC;
+      const x2 = tLeft + (isCompact ? 1 : 2), y2 = tyC;
       const mx = (x1 + x2) / 2;
-      const my = Math.min(y1, y2) - 11;
+      const my = Math.min(y1, y2) - (isCompact ? 6.5 : 11);
       return 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
              ' Q ' + mx.toFixed(1) + ' ' + my.toFixed(1) + ', ' +
                      x2.toFixed(1) + ' ' + y2.toFixed(1);
     }
     // Arch cleanly above intermediate day chips
-    const x1 = fxC + Math.min(24, fromR.width * 0.18), y1 = fTop + 2;
-    const x2 = txC - Math.min(24, toR.width * 0.18), y2 = tTop + 2;
-    const archY = Math.min(y1, y2) - 22;
+    const x1 = fxC + Math.min(20, fromR.width * 0.18), y1 = fTop + 1;
+    const x2 = txC - Math.min(20, toR.width * 0.18), y2 = tTop + 1;
+    const archY = Math.min(y1, y2) - (isCompact ? 13 : 22);
     return 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
            ' C ' + x1.toFixed(1) + ' ' + archY.toFixed(1) + ', ' +
                    x2.toFixed(1) + ' ' + archY.toFixed(1) + ', ' +
@@ -2393,7 +2648,7 @@ function computeCalArrowPath(fromR, toR, stageR) {
   if (txC > fxC && tLeft >= fRight - 6) {
     const x1 = fRight - 2, y1 = fyC;
     const x2 = tLeft + 2, y2 = tyC;
-    const dx = Math.max(24, (x2 - x1) * 0.48);
+    const dx = Math.max(isCompact ? 14 : 24, (x2 - x1) * 0.48);
     return 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
            ' C ' + (x1 + dx).toFixed(1) + ' ' + y1.toFixed(1) + ', ' +
                    (x2 - dx).toFixed(1) + ' ' + y2.toFixed(1) + ', ' +
@@ -2404,7 +2659,7 @@ function computeCalArrowPath(fromR, toR, stageR) {
   if (tyC >= fyC) {
     const x1 = fxC, y1 = fBot - 1;
     const x2 = txC, y2 = tTop + 1;
-    const dy = Math.max(26, Math.abs(y2 - y1) * 0.48);
+    const dy = Math.max(isCompact ? 16 : 26, Math.abs(y2 - y1) * 0.48);
     return 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
            ' C ' + x1.toFixed(1) + ' ' + (y1 + dy).toFixed(1) + ', ' +
                    x2.toFixed(1) + ' ' + (y2 - dy).toFixed(1) + ', ' +
@@ -2414,7 +2669,7 @@ function computeCalArrowPath(fromR, toR, stageR) {
   // Fallback curve
   const x1 = fLeft + 2, y1 = fyC;
   const x2 = tRight - 2, y2 = tyC;
-  const dx = Math.max(26, Math.abs(x1 - x2) * 0.42);
+  const dx = Math.max(isCompact ? 16 : 26, Math.abs(x1 - x2) * 0.42);
   return 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
          ' C ' + (x1 - dx).toFixed(1) + ' ' + y1.toFixed(1) + ', ' +
                  (x2 + dx).toFixed(1) + ' ' + y2.toFixed(1) + ', ' +
@@ -2444,6 +2699,7 @@ function drawCalendarArrows() {
   const stageRect = stage.getBoundingClientRect();
   if (stageRect.width < 10 || stageRect.height < 10) return;
 
+  const isCompact = stageRect.width < 520;
   svg.setAttribute('viewBox', '0 0 ' + Math.round(stageRect.width) + ' ' + Math.round(stageRect.height));
 
   const nodesByUid = {};
@@ -2460,6 +2716,10 @@ function drawCalendarArrows() {
     if (!tgScroll || !scRect || !tgScroll.contains(el)) return true;
     return r.bottom > scRect.top + 4 && r.top < scRect.bottom - 4;
   }
+
+  const haloW = isCompact ? '3.6' : '5.5';
+  const strokeWBase = isCompact ? '1.8' : '2.35';
+  const strokeWFocus = isCompact ? '2.15' : '2.8';
 
   const paths = [];
   edges.forEach(function (edge) {
@@ -2480,12 +2740,13 @@ function drawCalendarArrows() {
     const opacity = (focusChain && !isFocused) ? '0.28' : (isFocused ? '1' : '0.86');
     const stroke = isFocused ? '#1d4ed8' : '#2563eb';
     const marker = isFocused ? 'url(#calArrowHeadFocus)' : 'url(#calArrowHeadBase)';
+    const sw = isFocused ? strokeWFocus : strokeWBase;
 
     paths.push(
-      '<path class="cal-arrow-halo" d="' + dPath + '" style="opacity:' + opacity + ';"></path>' +
+      '<path class="cal-arrow-halo" d="' + dPath + '" style="stroke-width:' + haloW + ';opacity:' + opacity + ';"></path>' +
       '<path class="cal-arrow-path' + (isFocused ? ' is-focused' : '') + '" ' +
         'data-edge-from="' + esc(edge.fromUid) + '" data-edge-to="' + esc(edge.toUid) + '" ' +
-        'd="' + dPath + '" stroke="' + stroke + '" marker-end="' + marker + '" style="opacity:' + opacity + ';"></path>'
+        'd="' + dPath + '" stroke="' + stroke + '" marker-end="' + marker + '" style="stroke-width:' + sw + ';opacity:' + opacity + ';"></path>'
     );
   });
 
@@ -2494,12 +2755,14 @@ function drawCalendarArrows() {
     return;
   }
 
+  const mwBase = isCompact ? '5.2' : '6.5';
+  const mwFocus = isCompact ? '5.6' : '7';
   const defs =
     '<defs>' +
-      '<marker id="calArrowHeadBase" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">' +
+      '<marker id="calArrowHeadBase" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="' + mwBase + '" markerHeight="' + mwBase + '" orient="auto-start-reverse">' +
         '<path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#2563eb"></path>' +
       '</marker>' +
-      '<marker id="calArrowHeadFocus" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">' +
+      '<marker id="calArrowHeadFocus" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="' + mwFocus + '" markerHeight="' + mwFocus + '" orient="auto-start-reverse">' +
         '<path d="M 0 1 L 9.5 5 L 0 9 z" fill="#1d4ed8"></path>' +
       '</marker>' +
     '</defs>';
@@ -2508,6 +2771,18 @@ function drawCalendarArrows() {
 }
 
 function afterCalendarRender(preserveScroll) {
+  if (CAL_STAGE_RO) {
+    try { CAL_STAGE_RO.disconnect(); } catch (e) {}
+    CAL_STAGE_RO = null;
+  }
+  const stage = document.getElementById('calArrowStage');
+  if (stage && typeof ResizeObserver !== 'undefined') {
+    CAL_STAGE_RO = new ResizeObserver(function () {
+      scheduleDrawCalendarArrows();
+    });
+    CAL_STAGE_RO.observe(stage);
+  }
+
   const sc = document.getElementById('calTgScroll');
   if (sc) {
     if (preserveScroll && STATE.calScrollTop !== null && !STATE.calNeedsAutoScroll) {
@@ -2533,6 +2808,7 @@ function afterCalendarRender(preserveScroll) {
     }, { passive: true });
   }
   drawCalendarArrows();
+  scheduleDrawCalendarArrows();
 }
 
 /* ==========================================================================
@@ -2610,6 +2886,23 @@ function openCalItemModal(uid) {
   else if (kind === 'gcal') openGcalModal(id);
 }
 
+function handleCalItemClickAction(uid, onDate) {
+  if (STATE.calLinkMode) {
+    handleCalLinkModeClick(uid);
+    return;
+  }
+  // On mobile fit Month View, first tap on a different date selects that date & spotlights its chain arrows
+  if (isMobileCalViewport() && STATE.calMobileFit && STATE.calView === 'month' && onDate) {
+    const curSel = STATE.calDate || STATE.data.today;
+    if (onDate !== curSel) {
+      const it = findCalItemByUid(uid);
+      selectCalMonthDay(onDate, it && it.chainId ? it.chainId : '');
+      return;
+    }
+  }
+  openCalItemModal(uid);
+}
+
 function applyOptimisticScheduleUpdate(item, next) {
   // next: { date, deltaDays, startTime, endTime, allDay }
   if (!STATE.data || !item) return null;
@@ -2655,7 +2948,8 @@ function applyOptimisticScheduleUpdate(item, next) {
     const m = STATE.data.miscList.find(function (x) { return x.id === (item.baseId || item.id); });
     if (!m) return null;
     if (item.isInlineStep) {
-      mutateMiscInlineStepInRecord(m, item, next);
+      const mutRes = mutateMiscInlineStepInRecord(m, item, next);
+      if (!mutRes || mutRes.aborted) return null;
       return {
         kind: 'misc-inline',
         id: m.id
@@ -2705,7 +2999,10 @@ function applyOptimisticScheduleUpdate(item, next) {
 }
 
 function persistScheduleChange(changePayload) {
-  if (!changePayload) return;
+  if (!changePayload) {
+    render(true);
+    return;
+  }
   commitLocalOptimisticRender();
   if (changePayload.kind === 'misc-inline') {
     enqueueSyncOp(
@@ -2722,13 +3019,25 @@ function persistScheduleChange(changePayload) {
   );
 }
 
+function isInsideOverlayOrPanel(target) {
+  return Boolean(target && target.closest && target.closest('#modalRoot, #modalSettings, #authOverlay, #lightboxRoot, #calMobileDayPanel'));
+}
+
 (function attachCalendarPointerEngine() {
   window.addEventListener('resize', function () {
     if (STATE.tab === 'calendar') scheduleDrawCalendarArrows();
   });
 
+  // Prevent mobile browser from canceling an activated long-press drag while keeping normal vertical scrolling 60fps
+  document.addEventListener('touchmove', function (e) {
+    if (CAL_DRAG && CAL_DRAG.mode !== 'touch-pending' && CAL_DRAG.mode !== 'cell-tap') {
+      if (e.cancelable) e.preventDefault();
+    }
+  }, { passive: false });
+
   document.addEventListener('pointerover', function (e) {
-    if (STATE.tab !== 'calendar' || CAL_DRAG) return;
+    if (STATE.tab !== 'calendar' || CAL_DRAG || e.pointerType === 'touch') return;
+    if (isInsideOverlayOrPanel(e.target)) return;
     const node = e.target && e.target.closest ? e.target.closest('[data-chain-id]') : null;
     const cid = node ? (node.getAttribute('data-chain-id') || '') : '';
     if (cid !== STATE.calHoverChainId) {
@@ -2739,6 +3048,7 @@ function persistScheduleChange(changePayload) {
   document.addEventListener('pointerdown', function (e) {
     if (STATE.tab !== 'calendar' || !STATE.data) return;
     if (e.button && e.button !== 0) return;
+    if (isInsideOverlayOrPanel(e.target)) return;
 
     const jumpPill = e.target.closest('[data-jump-cal-date]');
     if (jumpPill) {
@@ -2756,9 +3066,10 @@ function persistScheduleChange(changePayload) {
     const evBlock = e.target.closest('[data-cal-block-uid]');
     const chipEl = e.target.closest('[data-cal-chip-uid]');
     const trackEl = e.target.closest('[data-cal-track-date]');
+    const monthCellEl = e.target.closest('[data-cal-month-date]');
 
     // Ignore clicks on buttons/inputs inside cells
-    if (!rzHandle && !evBlock && !chipEl && e.target.closest('button, input, select, a')) return;
+    if (!rzHandle && !evBlock && !chipEl && e.target.closest('button, input, select, a, label')) return;
 
     // In direct click-to-link mode, disable resize/slot-create and treat chip/block clicks cleanly
     if (STATE.calLinkMode && (evBlock || chipEl)) {
@@ -2841,7 +3152,7 @@ function persistScheduleChange(changePayload) {
           evBlock.classList.add('is-active-drag');
           showCalGhost(startX, startY, item.icon + ' ' + item.shortTitle, item.startTime + ' ~ ' + item.endTime + ' (드래그 이동중)');
         }, 210);
-        CAL_DRAG = { mode: 'touch-pending', holdTimer: holdTimer, uid: uid, startX: startX, startY: startY };
+        CAL_DRAG = { mode: 'touch-pending', holdTimer: holdTimer, uid: uid, originDate: onDate, startX: startX, startY: startY };
       } else {
         e.preventDefault();
         initBlockDrag();
@@ -2882,7 +3193,7 @@ function persistScheduleChange(changePayload) {
           chipEl.classList.add('dragging-src');
           showCalGhost(sx, sy, item.icon + ' ' + item.shortTitle, '원하는 날짜·시간으로 이동');
         }, 220);
-        CAL_DRAG = { mode: 'touch-pending', holdTimer: holdTimer, uid: uid, startX: sx, startY: sy };
+        CAL_DRAG = { mode: 'touch-pending', holdTimer: holdTimer, uid: uid, originDate: onDate, startX: sx, startY: sy };
       } else {
         e.preventDefault();
         startChipDrag();
@@ -2890,7 +3201,19 @@ function persistScheduleChange(changePayload) {
       return;
     }
 
-    // 4) Empty Time-Track Drag to Create New 10-Minute Schedule (Mouse)
+    // 4) Empty Month Cell Tap (selects date for Mobile Split Panel & spotlights chain arrows)
+    if (monthCellEl) {
+      CAL_DRAG = {
+        mode: 'cell-tap',
+        targetDate: monthCellEl.getAttribute('data-cal-month-date'),
+        startX: e.clientX,
+        startY: e.clientY,
+        moved: false
+      };
+      return;
+    }
+
+    // 5) Empty Time-Track Drag to Create New 10-Minute Schedule (Mouse)
     if (trackEl && !isTouch) {
       e.preventDefault();
       const onDate = trackEl.getAttribute('data-cal-track-date');
@@ -2915,9 +3238,9 @@ function persistScheduleChange(changePayload) {
   document.addEventListener('pointermove', function (e) {
     if (!CAL_DRAG) return;
 
-    if (CAL_DRAG.mode === 'touch-pending') {
+    if (CAL_DRAG.mode === 'touch-pending' || CAL_DRAG.mode === 'cell-tap') {
       if (Math.hypot(e.clientX - CAL_DRAG.startX, e.clientY - CAL_DRAG.startY) > 8) {
-        clearTimeout(CAL_DRAG.holdTimer);
+        if (CAL_DRAG.holdTimer) clearTimeout(CAL_DRAG.holdTimer);
         CAL_DRAG = null;
       }
       return;
@@ -2949,6 +3272,7 @@ function persistScheduleChange(changePayload) {
       const rangeStr = minsToTime(CAL_DRAG.curStart) + ' ~ ' + minsToTime(CAL_DRAG.curEnd);
       if (timeSpan) timeSpan.textContent = rangeStr;
       showCalGhost(e.clientX, e.clientY, '⏱ ' + rangeStr + ' (' + formatDurationKr(dur) + ')', CAL_DRAG.item.shortTitle);
+      scheduleDrawCalendarArrows();
       return;
     }
 
@@ -2993,6 +3317,7 @@ function persistScheduleChange(changePayload) {
         CAL_DRAG.el.style.top = ((newStart / 10) * px10) + 'px';
         const timeSpan = CAL_DRAG.el.querySelector('.js-ev-time');
         if (timeSpan) timeSpan.textContent = rangeStr;
+        scheduleDrawCalendarArrows();
       } else {
         renderSlotPreview(overTrack, newStart, newEnd, '⏰ ' + rangeStr);
       }
@@ -3092,14 +3417,21 @@ function persistScheduleChange(changePayload) {
     hideCalGhost();
     clearCalHighlights();
 
+    if (st.mode === 'cell-tap') {
+      if (st.targetDate && STATE.calDate !== st.targetDate) {
+        selectCalMonthDay(st.targetDate);
+      }
+      return;
+    }
+
     if (st.mode === 'touch-pending') {
-      openCalItemModal(st.uid);
+      handleCalItemClickAction(st.uid, st.originDate);
       return;
     }
 
     if (!st.moved) {
       if (st.mode === 'chip-drag' || st.mode === 'block-move') {
-        openCalItemModal(st.uid);
+        handleCalItemClickAction(st.uid, st.originDate);
       }
       return;
     }
@@ -3183,11 +3515,16 @@ function persistScheduleChange(changePayload) {
   document.addEventListener('pointerup', finishCalPointer);
   document.addEventListener('pointercancel', function () {
     if (!CAL_DRAG) return;
+    const prevMode = CAL_DRAG.mode;
+    const wasMoved = Boolean(CAL_DRAG.moved);
     if (CAL_DRAG.holdTimer) clearTimeout(CAL_DRAG.holdTimer);
     CAL_DRAG = null;
     hideCalGhost();
     clearCalHighlights();
-    if (STATE.tab === 'calendar') render(true);
+    // Do NOT re-render DOM during normal touch scrolling (touch-pending / cell-tap)!
+    if (STATE.tab === 'calendar' && (prevMode === 'resize-top' || prevMode === 'resize-bot' || (prevMode === 'block-move' && wasMoved))) {
+      render(true);
+    }
   });
 })();
 
@@ -3827,8 +4164,44 @@ function normalizePrevRefValue(rawPrev) {
   return v;
 }
 
+function getDownstreamBaseUids(rootBaseUid) {
+  const normRoot = normalizePrevRefValue(rootBaseUid);
+  const out = {};
+  if (!normRoot || !STATE.data) return out;
+  const childrenByPrev = {};
+  (STATE.data.tasks || []).forEach(function (t) {
+    const p = normalizePrevRefValue(t.prevId);
+    if (!p) return;
+    if (!childrenByPrev[p]) childrenByPrev[p] = [];
+    childrenByPrev[p].push('task:' + t.id);
+  });
+  (STATE.data.miscList || []).forEach(function (m) {
+    const p = normalizePrevRefValue(m.prevId);
+    if (!p) return;
+    if (!childrenByPrev[p]) childrenByPrev[p] = [];
+    childrenByPrev[p].push('misc:' + m.id);
+  });
+  const queue = (childrenByPrev[normRoot] || []).slice();
+  const visited = {};
+  visited[normRoot] = true;
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (!cur || visited[cur]) continue;
+    visited[cur] = true;
+    out[cur] = true;
+    const kids = childrenByPrev[cur];
+    if (kids && kids.length) {
+      for (let i = 0; i < kids.length; i++) {
+        if (!visited[kids[i]]) queue.push(kids[i]);
+      }
+    }
+  }
+  return out;
+}
+
 function buildPrevScheduleOptionsHtml(selfBaseUid, curPrevVal) {
   const normCur = normalizePrevRefValue(curPrevVal);
+  const blocked = selfBaseUid ? getDownstreamBaseUids(selfBaseUid) : {};
   const miscList = STATE.data.miscList || [];
   const taskList = STATE.data.tasks || [];
   let found = !normCur;
@@ -3839,11 +4212,12 @@ function buildPrevScheduleOptionsHtml(selfBaseUid, curPrevVal) {
     const val = 'misc:' + m.id;
     const sel = val === normCur;
     if (sel) found = true;
+    const isBlocked = !!blocked[val] && !sel;
     const steps = parseMiscInlineSteps(m);
     const dateLbl = steps ? (shortMD(steps[0].date) + '~' + shortMD(steps[steps.length - 1].date)) : shortMD(m.date);
     const titleStr = firstLine(m.content).slice(0, 36);
-    return '<option value="' + esc(val) + '"' + (sel ? ' selected' : '') + '>' +
-      esc('🧰 ' + m.id + ' (' + dateLbl + ') [' + m.category + '] ' + titleStr) +
+    return '<option value="' + esc(val) + '"' + (sel ? ' selected' : '') + (isBlocked ? ' disabled' : '') + '>' +
+      esc('🧰 ' + m.id + ' (' + dateLbl + ') [' + m.category + '] ' + titleStr + (isBlocked ? ' (후속 일정 - 순환방지)' : '')) +
     '</option>';
   }).join('');
 
@@ -3853,9 +4227,10 @@ function buildPrevScheduleOptionsHtml(selfBaseUid, curPrevVal) {
     const val = 'task:' + t.id;
     const sel = val === normCur;
     if (sel) found = true;
+    const isBlocked = !!blocked[val] && !sel;
     const dateLbl = shortMD(t.dueDate || t.startDate);
-    return '<option value="' + esc(val) + '"' + (sel ? ' selected' : '') + '>' +
-      esc('📌 ' + t.id + ' (' + dateLbl + ') [' + t.projectId + '] ' + t.name.slice(0, 34)) +
+    return '<option value="' + esc(val) + '"' + (sel ? ' selected' : '') + (isBlocked ? ' disabled' : '') + '>' +
+      esc('📌 ' + t.id + ' (' + dateLbl + ') [' + t.projectId + '] ' + t.name.slice(0, 34) + (isBlocked ? ' (후속 일정 - 순환방지)' : '')) +
     '</option>';
   }).join('');
 
@@ -4035,11 +4410,19 @@ function submitTask() {
   const cleanMemo = stripTimeTag(document.getElementById('fTaskMemo').value);
   const existingId = document.getElementById('fTaskId').value.trim();
   const isNew = !existingId;
+  if (!isNew && prevIdVal) {
+    const normPrev = normalizePrevRefValue(prevIdVal);
+    if (normPrev === ('task:' + existingId) || getDownstreamBaseUids('task:' + existingId)[normPrev]) {
+      showToast('후속 일정을 선행으로 지정하면 순환 오류가 발생합니다.', 'err');
+      return;
+    }
+  }
   const localId = existingId || generateLocalNextId(STATE.data.tasks, 'TASK-');
   const statusVal = document.getElementById('fTaskStat').value;
   const pctVal = statusVal === '완료' ? 100 : Number(document.getElementById('fTaskPct').value);
   const sDateVal = document.getElementById('fTaskStart').value;
-  const dDateVal = document.getElementById('fTaskDue').value || sDateVal;
+  let dDateVal = document.getElementById('fTaskDue').value || sDateVal;
+  if (sDateVal && dDateVal && dDateVal < sDateVal) dDateVal = sDateVal;
   const prjIdVal = document.getElementById('fTaskPrj').value;
   const phaseVal = document.getElementById('fTaskPhase').value;
 
@@ -4133,6 +4516,13 @@ function submitMisc() {
   const cleanContent = stripTimeTag(rawInput);
   const existingId = document.getElementById('fMiscId').value.trim();
   const isNew = !existingId;
+  if (!isNew && prevIdVal) {
+    const normPrev = normalizePrevRefValue(prevIdVal);
+    if (normPrev === ('misc:' + existingId) || getDownstreamBaseUids('misc:' + existingId)[normPrev]) {
+      showToast('후속 일정을 선행으로 지정하면 순환 오류가 발생합니다.', 'err');
+      return;
+    }
+  }
   const localId = existingId || generateLocalNextId(STATE.data.miscList, 'MISC-');
 
   const miscFields = {
