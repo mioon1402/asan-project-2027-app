@@ -1,5 +1,5 @@
 /* ==========================================================================
-   2027 Project Management Mobile PWA — Client Logic (app.js v5.7)
+   2027 Project Management Mobile PWA — Client Logic (app.js v5.8 — Facility Sync Hub)
    Standalone GitHub Pages PWA + Google Sheets Modal + Fast JSON API (v5.7)
    - Mobile-First At-a-Glance Calendar + Selected-Day Split Panel + 7-Day Strip
    - Continuing Multi-Day Schedule Arrow Chains (SVG Curves + >> 날짜 Auto-Chain)
@@ -14,8 +14,22 @@ const STORAGE_KEYS = {
   PIN: 'pm2027_pwa_pin_v52',
   API: 'pm2027_pwa_api_v52',
   CACHE: 'pm2027_pwa_cache_v52',
-  QUEUE: 'pm2027_pwa_queue_v55'
+  QUEUE: 'pm2027_pwa_queue_v55',
+  FAC_URL: 'pm2027_fac_url_v58'
 };
+
+const DEFAULT_FACILITY_APP_URL = 'https://mioon1402.github.io/asan-facility-app/';
+
+function getFacilityAppUrl() {
+  return (localStorage.getItem(STORAGE_KEYS.FAC_URL) || '').trim() ||
+    (STATE.data && STATE.data.facilityAppUrl) ||
+    DEFAULT_FACILITY_APP_URL;
+}
+
+function getFacilityHistoryUrl(eqId) {
+  const base = getFacilityAppUrl().replace(/\?.*$/, '');
+  return eqId ? (base + '?eq=' + encodeURIComponent(eqId) + '&mode=history') : base;
+}
 
 function isAppsScriptModalEnv() {
   return typeof google !== 'undefined' && Boolean(google && google.script && google.script.run);
@@ -79,9 +93,10 @@ const STATE = {
   logSearch: '',
   taskPrjFilter: '',
   taskStatusFilter: 'all',
-  miscStatusFilter: 'open', // 'open' | 'all' | '진행중' | '부품대기' | '완료'
+  miscStatusFilter: 'open', // 'open' | 'all' | 'facility' | '진행중' | '부품대기' | '완료'
   miscCatFilter: '',
   miscSearch: '',
+  facPanelOpen: true,
   photoCache: {},
   pendingPhotos: []
 };
@@ -252,6 +267,8 @@ function submitPinAuth() {
 function openSettingsModal() {
   document.getElementById('cfgApiUrl').value = localStorage.getItem(STORAGE_KEYS.API) || DEFAULT_API_URL;
   document.getElementById('cfgPin').value = getPin();
+  const facEl = document.getElementById('cfgFacUrl');
+  if (facEl) facEl.value = localStorage.getItem(STORAGE_KEYS.FAC_URL) || '';
   document.getElementById('modalSettings').classList.remove('hidden');
 }
 
@@ -262,8 +279,12 @@ function closeSettingsModal() {
 function saveSettingsModal() {
   const api = document.getElementById('cfgApiUrl').value.trim();
   const pin = document.getElementById('cfgPin').value.trim();
+  const facEl = document.getElementById('cfgFacUrl');
+  const fac = facEl ? facEl.value.trim() : '';
   if (api) localStorage.setItem(STORAGE_KEYS.API, api);
   else localStorage.removeItem(STORAGE_KEYS.API);
+  if (fac) localStorage.setItem(STORAGE_KEYS.FAC_URL, fac);
+  else localStorage.removeItem(STORAGE_KEYS.FAC_URL);
   if (pin) localStorage.setItem(STORAGE_KEYS.PIN, pin);
   closeSettingsModal();
   document.getElementById('authOverlay').classList.add('hidden');
@@ -420,10 +441,18 @@ function normalizeLoadedData(data) {
     m.startTime = cleanHHMM(m.startTime) || parsed.startTime || '';
     m.endTime = cleanHHMM(m.endTime) || parsed.endTime || '';
     m.prevId = String(m.prevId || parsed.prevId || '').trim();
+    m.eqId = String(m.eqId || '').trim();
+    m.facLogId = String(m.facLogId || '').trim();
+    m.facWorkType = String(m.facWorkType || '').trim();
     if (m.startTime && !m.endTime) {
       m.endTime = minsToTime(Math.min(1440, timeToMins(m.startTime) + 60));
     }
   });
+  data.equipments = Array.isArray(data.equipments) ? data.equipments : [];
+  data.facilityLogs = Array.isArray(data.facilityLogs) ? data.facilityLogs : [];
+  if (data.dropdowns && !Array.isArray(data.dropdowns.facWorkTypes)) {
+    data.dropdowns.facWorkTypes = ['고장수리', '예방점검', '부품교체', '설비제작', '동파방지', '개선작업', '기타'];
+  }
   (data.gcalEvents || []).forEach(function (ev, idx) {
     if (!ev.id) ev.id = 'gcal-idx-' + idx;
   });
@@ -698,7 +727,7 @@ function statusPillClass(st) {
   if (st === '완료') return 'pill-done';
   if (st === '진행중') return 'pill-prog';
   if (st === '지연' || st === '부품대기') return 'pill-delay';
-  if (st === '계획중' || st === '대기' || st === '검토중') return 'pill-plan';
+  if (st === '계획중' || st === '대기' || st === '검토중' || st === '업체방문예정') return 'pill-plan';
   return 'pill-hold';
 }
 
@@ -725,6 +754,7 @@ const SYNC_ENGINE = {
   noBatchSupport: false,  // true when backend < v5.5
   noSchedSupport: false,  // true when backend < v5.4
   noLinkColSupport: false,// true when backend < v5.6
+  noFacSyncSupport: false,// true when backend < v5.8
   drainWaiters: []
 };
 
@@ -863,6 +893,10 @@ function buildSaveMiscPayloadFromState(miscId, isNew) {
     startTime: m.startTime || '',
     endTime: m.startTime ? (m.endTime || '') : '',
     prevId: m.prevId || '',
+    eqId: m.eqId || '',
+    facLogId: m.facLogId || '',
+    facWorkType: m.facWorkType || '',
+    syncToFacility: Boolean(m.syncToFacility),
     fast: true
   };
 }
@@ -926,6 +960,7 @@ function detectServerCapabilitiesFromData(data) {
   if (!data) return;
   const ver = String(data.apiVersion || '').trim();
   SYNC_ENGINE.noLinkColSupport = !ver || ver < 'v5.6';
+  SYNC_ENGINE.noFacSyncSupport = !ver || ver < 'v5.8';
   if (!ver) {
     // v5.3 server: lacks batchMutate and updateSchedule
     SYNC_ENGINE.noBatchSupport = true;
@@ -1090,6 +1125,21 @@ async function processSyncQueue() {
               remapTempIdInClientState(oldId, res.idRemap[oldId]);
             });
           }
+          if (res && Array.isArray(res.results)) {
+            let facErr = '';
+            res.results.forEach(function (rr) {
+              if (rr && rr.id && rr.facLogId && STATE.data) {
+                const mm = STATE.data.miscList.find(function (x) { return x.id === rr.id; });
+                if (mm && mm.facLogId !== rr.facLogId) {
+                  mm.facLogId = rr.facLogId;
+                  mm.syncToFacility = false;
+                  render(true);
+                }
+              }
+              if (rr && rr.facSyncError) facErr = rr.facSyncError;
+            });
+            if (facErr) showToast('설비일지 연동 지연: ' + facErr, 'err');
+          }
           if (res && Array.isArray(res.skipped) && res.skipped.length) {
             showToast('시트에서 삭제된 항목 변경을 건너뛰었습니다: ' + res.skipped[0].error, 'err');
           }
@@ -1135,6 +1185,13 @@ async function processSyncQueue() {
         // ★ 중요: STATE.data를 이전 요청의 늦은 resSingle.data로 덮어쓰지 않음! (연속 수정 유실 원천 차단)
         if (op.tempId && resSingle && resSingle.id && resSingle.id !== op.tempId) {
           remapTempIdInClientState(op.tempId, resSingle.id);
+        }
+        if (resSingle && resSingle.id && resSingle.facLogId && STATE.data) {
+          const mm2 = STATE.data.miscList.find(function (x) { return x.id === resSingle.id; });
+          if (mm2) { mm2.facLogId = resSingle.facLogId; mm2.syncToFacility = false; render(true); }
+        }
+        if (resSingle && resSingle.facSyncError) {
+          showToast('설비일지 연동 지연: ' + resSingle.facSyncError, 'err');
         }
         if (resSingle && resSingle.data && resSingle.data.apiVersion) {
           STATE.data.apiVersion = resSingle.data.apiVersion;
@@ -1350,6 +1407,7 @@ function renderHome() {
     if (cnt > maxTaskOv) { maxTaskOv = cnt; maxTaskOvDay = day; }
   }
 
+  const unlinkedFacOpen = getUnlinkedOpenFacilityLogs();
   let alertHtml = '';
   if (delayedTasks.length > 0) {
     alertHtml =
@@ -1362,6 +1420,13 @@ function renderHome() {
       '<div class="alert-strip warn">' +
         '<div><strong>🔥 일정 겹침 감지:</strong> ' + shortMD(maxTaskOvDay) + '(' + dowKr(maxTaskOvDay) + ')에 세부작업 <strong>' + maxTaskOv + '건</strong>이 겹쳐 있습니다.</div>' +
         '<button type="button" class="btn btn-sm" onclick="openCalendarAtDate(\'' + esc(maxTaskOvDay) + '\',\'day\')">일간 시간배치 →</button>' +
+      '</div>';
+  }
+  if (unlinkedFacOpen.length > 0) {
+    alertHtml +=
+      '<div class="alert-strip warn" style="background:#eff6ff;border-color:#bfdbfe;color:#1e3a8a;margin-top:8px;">' +
+        '<div><strong>🏭 설비 앱 미연동 미완료 ' + unlinkedFacOpen.length + '건:</strong> 일정·잡무로 가져와 한 번에 관리할 수 있습니다.</div>' +
+        '<button type="button" class="btn btn-sm" onclick="STATE.facPanelOpen=true;setTab(\'misc\')">가져오기 →</button>' +
       '</div>';
   }
 
@@ -3940,31 +4005,61 @@ function hydrateVisiblePhotos() {
 /* ==========================================================================
    8. TAB 5: 잡무·구매 (잡무_및_구매기록)
    ========================================================================== */
+function getUnlinkedOpenFacilityLogs() {
+  if (!STATE.data || !Array.isArray(STATE.data.facilityLogs)) return [];
+  const linkedLogSet = {};
+  (STATE.data.miscList || []).forEach(function (m) {
+    if (m.facLogId) linkedLogSet[m.facLogId] = true;
+  });
+  return STATE.data.facilityLogs.filter(function (fl) {
+    return fl && fl.id && fl.status !== '완료' && !fl.linkedMiscId && !linkedLogSet[fl.id];
+  });
+}
+
+function findEquipmentById(eqId) {
+  if (!eqId || !STATE.data || !Array.isArray(STATE.data.equipments)) return null;
+  const target = String(eqId).trim().toUpperCase();
+  return STATE.data.equipments.find(function (e) { return e.id.toUpperCase() === target; }) || null;
+}
+
 function getFilteredMisc() {
   const d = STATE.data;
   const q = STATE.miscSearch.trim().toLowerCase();
   return d.miscList.filter(function (m) {
     if (STATE.miscStatusFilter === 'open' && m.status === '완료') return false;
-    if (STATE.miscStatusFilter !== 'all' && STATE.miscStatusFilter !== 'open' && m.status !== STATE.miscStatusFilter) return false;
+    if (STATE.miscStatusFilter === 'facility' && !m.eqId && !m.facLogId) return false;
+    if (STATE.miscStatusFilter !== 'all' && STATE.miscStatusFilter !== 'open' && STATE.miscStatusFilter !== 'facility' && m.status !== STATE.miscStatusFilter) return false;
     if (STATE.miscCatFilter && m.category !== STATE.miscCatFilter) return false;
-    if (q && (m.content + ' ' + m.category + ' ' + m.id + ' ' + m.owner).toLowerCase().indexOf(q) === -1) return false;
+    if (q) {
+      const hay = (m.content + ' ' + m.category + ' ' + m.id + ' ' + m.owner + ' ' + (m.eqId || '') + ' ' + (m.facLogId || '')).toLowerCase();
+      if (hay.indexOf(q) === -1) return false;
+    }
     return true;
   });
 }
 
 function buildMiscCardsHtml() {
   const filtered = getFilteredMisc();
-  const nextStatusMap = { '진행중': '완료', '부품대기': '진행중', '완료': '진행중' };
+  const nextStatusMap = { '진행중': '완료', '부품대기': '진행중', '업체방문예정': '진행중', '보류': '진행중', '완료': '진행중' };
   return filtered.length ? filtered.map(function (m) {
     const nextSt = nextStatusMap[m.status] || '완료';
     const inlineSteps = parseMiscInlineSteps(m);
     const latestDate = inlineSteps ? inlineSteps[inlineSteps.length - 1].date : m.date;
+    const eqInfo = m.eqId ? findEquipmentById(m.eqId) : null;
+    const eqBadge = m.eqId
+      ? '<a class="pill pill-fac tabular" href="' + esc(getFacilityHistoryUrl(m.eqId)) + '" target="_blank" rel="noopener" title="' + esc(eqInfo ? eqInfo.stdName : m.eqId) + '">🏭 ' + esc(m.eqId) + '</a>'
+      : '';
+    const logBadge = m.facLogId
+      ? '<a class="pill pill-fac tabular" href="' + esc(getFacilityHistoryUrl(m.eqId || '')) + '" target="_blank" rel="noopener">🔗 ' + esc(m.facLogId) + ' ↗</a>'
+      : '';
     return '<div class="item-card" style="margin-bottom:9px;">' +
       '<div class="item-top">' +
         '<div class="item-badges">' +
           '<span class="pill pill-id">' + esc(m.id) + '</span>' +
           '<span class="pill pill-cat">' + esc(m.category) + '</span>' +
           '<span class="pill ' + statusPillClass(m.status) + '">' + esc(m.status) + '</span>' +
+          eqBadge +
+          logBadge +
           (inlineSteps ? '<span class="pill pill-prog tabular">🔗 연속 ' + inlineSteps.length + '단계</span>' : '') +
           (m.prevId ? '<span class="pill pill-plan tabular">🔗 선행연결</span>' : '') +
           (m.startTime ? '<span class="pill pill-prog tabular">⏰ ' + esc(m.startTime + (m.endTime ? '~' + m.endTime : '')) + '</span>' : '') +
@@ -3986,6 +4081,47 @@ function buildMiscCardsHtml() {
   }).join('') : '<div class="card empty-box">표시할 잡무·구매 기록이 없습니다.</div>';
 }
 
+function buildUnlinkedFacilityPanelHtml() {
+  const list = getUnlinkedOpenFacilityLogs();
+  if (!list.length) return '';
+  const rowsHtml = STATE.facPanelOpen ? (
+    '<div class="fac-open-list">' + list.slice(0, 12).map(function (fl) {
+      return '<div class="fac-open-row">' +
+        '<div class="item-top">' +
+          '<div class="item-badges">' +
+            '<span class="pill pill-fac tabular">' + esc(fl.id) + '</span>' +
+            '<span class="pill ' + statusPillClass(fl.status) + '">' + esc(fl.status) + '</span>' +
+            '<span class="pill pill-cat">' + esc(fl.workType || '설비') + '</span>' +
+            (fl.photoCount ? '<span class="sec-sub">📸 ' + fl.photoCount + '</span>' : '') +
+            (fl.worker ? '<span class="sec-sub">👤 ' + esc(fl.worker) + '</span>' : '') +
+          '</div>' +
+          '<span class="sec-sub tabular">' + esc(fl.date) + '</span>' +
+        '</div>' +
+        '<div style="font-size:12.5px;font-weight:700;color:var(--text);">' + esc(fl.stdName || fl.eqId) + '</div>' +
+        '<div style="font-size:12px;color:var(--text-sub);line-height:1.4;">' + esc(firstLine(fl.detail || fl.reason)) + '</div>' +
+        '<div class="card-actions">' +
+          '<button type="button" class="btn btn-xs btn-primary" onclick="runImportFacilityLog(\'' + esc(fl.id) + '\')">+ 잡무·일정 가져오기</button>' +
+          '<button type="button" class="btn btn-xs btn-success-soft" onclick="runCompleteFacilityLog(\'' + esc(fl.id) + '\')">✓ 설비일지 완료</button>' +
+          '<a class="btn btn-xs" style="margin-left:auto;text-decoration:none;" href="' + esc(getFacilityHistoryUrl(fl.eqId)) + '" target="_blank" rel="noopener">설비앱 ↗</a>' +
+        '</div>' +
+      '</div>';
+    }).join('') +
+    (list.length > 12 ? '<div class="sec-sub" style="text-align:center;">외 ' + (list.length - 12) + '건은 공장 설비 앱에서 확인하세요.</div>' : '') +
+    '</div>'
+  ) : '';
+
+  return '<div class="fac-open-panel">' +
+    '<div class="fac-open-hdr" onclick="STATE.facPanelOpen=!STATE.facPanelOpen;render(true)">' +
+      '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+        '<strong style="font-size:13px;color:#1e3a8a;">🏭 설비 앱 미완료 이력 (미연동 ' + list.length + '건)</strong>' +
+        '<span class="sec-sub">한 번만 가져오면 양쪽 상태 자동 동기화</span>' +
+      '</div>' +
+      '<span class="sec-sub" style="font-weight:700;color:var(--primary);">' + (STATE.facPanelOpen ? '접기 ▲' : '펼치기 ▼') + '</span>' +
+    '</div>' +
+    rowsHtml +
+  '</div>';
+}
+
 function updateMiscListOnly() {
   const box = document.getElementById('miscListBody');
   if (box) box.innerHTML = buildMiscCardsHtml();
@@ -3995,21 +4131,27 @@ function updateMiscListOnly() {
 
 function renderMisc() {
   const count = getFilteredMisc().length;
+  const facNotice = SYNC_ENGINE.noFacSyncSupport
+    ? '<div class="alert-strip warn" style="margin-bottom:10px;"><div><strong>ℹ️ 백엔드 업데이트 안내:</strong> Code.gs v5.8 배포 후 설비 선택·양방향 일지 자동연동이 활성화됩니다.</div></div>'
+    : '';
   return '' +
     '<div class="sec-head">' +
       '<h2 class="sec-title">🧰 잡무 및 구매기록 <span id="miscCountBadge">(' + count + ')</span></h2>' +
-      '<div style="display:flex;gap:6px;">' +
-        '<button type="button" class="btn btn-sm btn-soft" onclick="setTab(\'calendar\')">📅 캘린더에서 보기</button>' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+        '<a class="btn btn-sm" style="text-decoration:none;" href="' + esc(getFacilityAppUrl()) + '" target="_blank" rel="noopener">🏭 설비 앱 ↗</a>' +
+        '<button type="button" class="btn btn-sm btn-soft" onclick="setTab(\'calendar\')">📅 캘린더</button>' +
         '<button type="button" class="btn btn-sm btn-primary" onclick="openMiscModal()">+ 새 기록</button>' +
       '</div>' +
     '</div>' +
+    facNotice +
+    buildUnlinkedFacilityPanelHtml() +
     '<div class="filter-bar">' +
       '<div class="chip-row">' +
-        [['open', '미완료만'], ['all', '전체'], ['진행중', '진행중'], ['부품대기', '부품대기'], ['완료', '완료']].map(function (pair) {
+        [['open', '미완료만'], ['facility', '🏭 설비연동'], ['all', '전체'], ['진행중', '진행중'], ['부품대기', '부품대기'], ['완료', '완료']].map(function (pair) {
           return '<button type="button" class="chip ' + (STATE.miscStatusFilter === pair[0] ? 'active' : '') + '" onclick="STATE.miscStatusFilter=\'' + pair[0] + '\';render()">' + pair[1] + '</button>';
         }).join('') +
       '</div>' +
-      '<input class="input search-input" placeholder="내용·업체·담당자 검색..." value="' + esc(STATE.miscSearch) + '" oninput="STATE.miscSearch=this.value;updateMiscListOnly()" />' +
+      '<input class="input search-input" placeholder="내용·설비ID(EQ-)·LOG-·담당자 검색..." value="' + esc(STATE.miscSearch) + '" oninput="STATE.miscSearch=this.value;updateMiscListOnly()" />' +
     '</div>' +
     '<div id="miscListBody">' + buildMiscCardsHtml() + '</div>';
 }
@@ -4452,6 +4594,36 @@ function submitTask() {
   enqueueSyncOp('task:' + localId, 'saveTask', buildSaveTaskPayloadFromState(localId, isNew), isNew ? localId : '');
 }
 
+function filterMiscEqOptions(selectedId) {
+  const qEl = document.getElementById('fMiscEqSearch');
+  const sel = document.getElementById('fMiscEqId');
+  if (!sel) return;
+  const q = qEl ? qEl.value.trim().toLowerCase() : '';
+  const curVal = selectedId !== undefined ? selectedId : sel.value;
+  const equips = (STATE.data && Array.isArray(STATE.data.equipments)) ? STATE.data.equipments : [];
+  const filtered = equips.filter(function (e) {
+    if (e.id === curVal) return true;
+    if (!q) return true;
+    return (e.id + ' ' + e.stdName + ' ' + (e.grp || '') + ' ' + (e.mgmtNo || '')).toLowerCase().indexOf(q) !== -1;
+  }).slice(0, 120);
+  sel.innerHTML = '<option value="">(일반 잡무 — 설비 미연동)</option>' + filtered.map(function (e) {
+    return '<option value="' + esc(e.id) + '"' + (e.id === curVal ? ' selected' : '') + '>' + esc(e.stdName) + '</option>';
+  }).join('');
+  onMiscEqChange();
+}
+
+function onMiscEqChange() {
+  const sel = document.getElementById('fMiscEqId');
+  const optsBox = document.getElementById('fMiscFacOptions');
+  const linkBtn = document.getElementById('fMiscFacHistLink');
+  const eqId = sel ? sel.value.trim() : '';
+  if (optsBox) optsBox.classList.toggle('hidden', !eqId);
+  if (linkBtn) {
+    linkBtn.classList.toggle('hidden', !eqId);
+    if (eqId) linkBtn.href = getFacilityHistoryUrl(eqId);
+  }
+}
+
 function openMiscModal(mid, presetSched, focusStepDate) {
   const m = mid ? STATE.data.miscList.find(function (x) { return x.id === mid; }) : null;
   const dd = STATE.data.dropdowns;
@@ -4462,11 +4634,40 @@ function openMiscModal(mid, presetSched, focusStepDate) {
   const defCat = m ? m.category : ((presetSched && presetSched.category) || '구매요청');
   const defOwner = m ? m.owner : ((presetSched && presetSched.owner) || '');
   const defContent = m ? m.content : ((presetSched && presetSched.contentPrefix) || '');
+  const defEqId = m ? (m.eqId || '') : ((presetSched && presetSched.eqId) || '');
+  const defFacLogId = m ? (m.facLogId || '') : '';
+  const defFacWorkType = m ? (m.facWorkType || '고장수리') : '고장수리';
+  const facWorkTypes = dd.facWorkTypes || ['고장수리', '예방점검', '부품교체', '설비제작', '동파방지', '개선작업', '기타'];
+  const hasEquips = Array.isArray(STATE.data.equipments) && STATE.data.equipments.length > 0;
   const chainBoxHtml = m ? buildChainTimelineBoxHtml('misc:' + m.id, focusStepDate || '') : '';
+
+  const facSectionHtml =
+    '<div class="fac-sync-box' + (defFacLogId ? ' is-linked' : '') + '">' +
+      '<div class="fac-sync-hdr">' +
+        '<span>🏭 공장 설비 연동 (선택 · 이중입력 방지)</span>' +
+        '<a id="fMiscFacHistLink" class="' + (defEqId ? '' : 'hidden') + '" href="' + esc(getFacilityHistoryUrl(defEqId)) + '" target="_blank" rel="noopener" style="font-size:11.5px;color:var(--primary);text-decoration:none;">설비 이력 ↗</a>' +
+      '</div>' +
+      (hasEquips
+        ? '<input class="input" style="margin-bottom:6px;" id="fMiscEqSearch" placeholder="설비명 · ID(EQ-) · 라인 빠른 검색..." oninput="filterMiscEqOptions()" />' +
+          '<select class="select" id="fMiscEqId" onchange="onMiscEqChange()"><option value="">(일반 잡무 — 설비 미연동)</option></select>'
+        : '<input class="input" id="fMiscEqId" value="' + esc(defEqId) + '" placeholder="예: EQ-342 (Code.gs v5.8 배포 시 전체 목록 검색 지원)" oninput="onMiscEqChange()" />') +
+      '<input type="hidden" id="fMiscFacLogId" value="' + esc(defFacLogId) + '">' +
+      '<div id="fMiscFacOptions" class="' + (defEqId ? '' : 'hidden') + '" style="margin-top:8px;">' +
+        '<div class="form-row-2" style="margin-bottom:4px;">' +
+          '<div class="form-group" style="margin-bottom:0;"><label class="form-label">설비일지 구분</label><select class="select" id="fMiscFacWorkType">' + buildOptions(facWorkTypes, defFacWorkType) + '</select></div>' +
+          '<div class="form-group" style="margin-bottom:0;"><label class="form-label">연동 상태</label><div style="padding:9px 10px;border-radius:var(--radius-sm);background:#fff;border:1px solid var(--border);font-size:12px;font-weight:700;color:' + (defFacLogId ? '#1d4ed8' : 'var(--text-muted)') + ';">' + (defFacLogId ? ('🔗 ' + esc(defFacLogId) + ' 연동됨') : '신규 연동 대기') + '</div></div>' +
+        '</div>' +
+        '<label class="check-row-inline">' +
+          '<input type="checkbox" id="fMiscSyncFac" ' + ((defFacLogId || !m) ? 'checked' : '') + (defFacLogId ? ' disabled' : '') + ' />' +
+          '<span>' + (defFacLogId ? '연동된 설비일지(' + esc(defFacLogId) + ')의 날짜·상태·설비 자동 동기화 중' : '저장 시 공장 설비 앱 [설비_일지기록]에도 자동 등록') + '</span>' +
+        '</label>' +
+      '</div>' +
+    '</div>';
 
   const body = '' +
     '<input type="hidden" id="fMiscId" value="' + esc(m ? m.id : '') + '">' +
     chainBoxHtml +
+    facSectionHtml +
     '<div class="form-row-2">' +
       '<div class="form-group"><label class="form-label">기준(최초) 날짜</label><input class="input" type="date" id="fMiscDate" value="' + esc(m ? m.date : defDate) + '"></div>' +
       '<div class="form-group"><label class="form-label">상태</label><select class="select" id="fMiscStat">' + buildOptions(dd.miscStatus, m ? m.status : '진행중') + '</select></div>' +
@@ -4502,6 +4703,7 @@ function openMiscModal(mid, presetSched, focusStepDate) {
     '<button type="button" class="btn" onclick="closeModal()">취소</button>' +
     '<button type="button" class="btn btn-primary" id="btnSaveMisc" onclick="submitMisc()">저장</button>'
   );
+  if (hasEquips) filterMiscEqOptions(defEqId);
 }
 
 function submitMisc() {
@@ -4525,6 +4727,15 @@ function submitMisc() {
   }
   const localId = existingId || generateLocalNextId(STATE.data.miscList, 'MISC-');
 
+  const eqIdEl = document.getElementById('fMiscEqId');
+  const eqIdVal = eqIdEl ? eqIdEl.value.trim() : '';
+  const facLogIdEl = document.getElementById('fMiscFacLogId');
+  const facLogIdVal = facLogIdEl ? facLogIdEl.value.trim() : '';
+  const facWtEl = document.getElementById('fMiscFacWorkType');
+  const facWtVal = (eqIdVal && facWtEl) ? facWtEl.value : '';
+  const syncFacEl = document.getElementById('fMiscSyncFac');
+  const syncFacVal = Boolean(eqIdVal) && Boolean((syncFacEl && syncFacEl.checked) || facLogIdVal);
+
   const miscFields = {
     date: document.getElementById('fMiscDate').value || STATE.data.today,
     category: document.getElementById('fMiscCat').value,
@@ -4533,7 +4744,11 @@ function submitMisc() {
     content: cleanContent,
     startTime: stTime || '',
     endTime: stTime ? enTime : '',
-    prevId: prevIdVal
+    prevId: prevIdVal,
+    eqId: eqIdVal,
+    facLogId: facLogIdVal,
+    facWorkType: facWtVal,
+    syncToFacility: syncFacVal
   };
 
   if (isNew) {
@@ -4959,8 +5174,50 @@ function runCycleMisc(miscId, nextStatus) {
   const m = STATE.data && STATE.data.miscList.find(function (x) { return x.id === miscId; });
   if (!m) return;
   m.status = String(nextStatus || '완료');
+  if (m.facLogId && Array.isArray(STATE.data.facilityLogs)) {
+    const fl = STATE.data.facilityLogs.find(function (x) { return x.id === m.facLogId; });
+    if (fl) fl.status = m.status;
+  }
   commitLocalOptimisticRender();
   enqueueSyncOp('misc:' + miscId, 'cycleMiscStatus', { miscId: miscId, nextStatus: m.status, fast: true });
+}
+
+async function runImportFacilityLog(logId) {
+  if (SYNC_ENGINE.noFacSyncSupport) {
+    showToast('Code.gs v5.8 배포 후 설비일지 가져오기가 가능합니다.', 'err');
+    return;
+  }
+  showToast('설비일지(' + logId + ')를 잡무·일정으로 가져오는 중...', '');
+  try {
+    await flushSyncQueueNow();
+    const res = await apiCall('importFacilityLog', { logId: logId });
+    if (res && res.data) {
+      saveBootCache(res.data);
+      applyLoadedData(res.data, true);
+    }
+    showToast(res.alreadyLinked ? ('이미 ' + res.miscId + '로 연동되어 있습니다.') : ('가져오기 완료! (' + res.miscId + ' ↔ ' + logId + ')'), 'ok');
+  } catch (err) {
+    showToast('가져오기 실패: ' + err.message, 'err');
+  }
+}
+
+async function runCompleteFacilityLog(logId) {
+  if (SYNC_ENGINE.noFacSyncSupport) {
+    showToast('Code.gs v5.8 배포 후 원격 완료 처리가 가능합니다.', 'err');
+    return;
+  }
+  showToast('설비일지(' + logId + ') 완료 처리 중...', '');
+  try {
+    await flushSyncQueueNow();
+    const res = await apiCall('updateFacilityLogStatus', { logId: logId, status: '완료' });
+    if (res && res.data) {
+      saveBootCache(res.data);
+      applyLoadedData(res.data, true);
+    }
+    showToast('설비일지(' + logId + ') 완료 처리되었습니다.', 'ok');
+  } catch (err) {
+    showToast('완료 처리 실패: ' + err.message, 'err');
+  }
 }
 
 async function runGenerateReport(logId) {
