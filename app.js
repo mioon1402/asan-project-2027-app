@@ -1,10 +1,11 @@
 /* ==========================================================================
-   2027 Project Management Mobile PWA — Client Logic (app.js v5.8 — Facility Sync Hub)
+   2027 Project Management Mobile PWA — Client Logic (app.js v5.9 — Daily Report)
    Standalone GitHub Pages PWA + Google Sheets Modal + Fast JSON API (v5.7)
    - Mobile-First At-a-Glance Calendar + Selected-Day Split Panel + 7-Day Strip
    - Continuing Multi-Day Schedule Arrow Chains (SVG Curves + >> 날짜 Auto-Chain)
    - Instant 0ms Optimistic UI + Deadlock-Proof Background Sync Queue (SYNC_ENGINE)
    - Month / Week / Day (10-Minute Precision Drag & Resize Time-Blocking)
+   - Integrated Daily Work Report (일일업무일지) with Edit/Hide/Add, Copy & A4 Print
    ========================================================================== */
 
 // ★ 보안상 공개 저장소에는 /exec 주소를 저장하지 않습니다. 구글 시트 [앱_보안설정] B6 원클릭 링크 또는 우측 상단 ⚙️ 설정을 사용하세요.
@@ -15,7 +16,8 @@ const STORAGE_KEYS = {
   API: 'pm2027_pwa_api_v52',
   CACHE: 'pm2027_pwa_cache_v52',
   QUEUE: 'pm2027_pwa_queue_v55',
-  FAC_URL: 'pm2027_fac_url_v58'
+  FAC_URL: 'pm2027_fac_url_v58',
+  DAILY: 'pm2027_daily_report_v59'
 };
 
 const DEFAULT_FACILITY_APP_URL = 'https://mioon1402.github.io/asan-facility-app/';
@@ -65,7 +67,7 @@ if ('serviceWorker' in navigator && !isAppsScriptModalEnv() && window.location.p
 const initialTabFromEnv = (function () {
   if (window.__INITIAL_TAB__) return window.__INITIAL_TAB__;
   const h = (window.location.hash || '').replace(/^#/, '').trim();
-  if (['home', 'calendar', 'gantt', 'work', 'misc'].indexOf(h) !== -1) return h;
+  if (['home', 'calendar', 'gantt', 'work', 'misc', 'daily'].indexOf(h) !== -1) return h;
   return 'home';
 })();
 
@@ -97,6 +99,10 @@ const STATE = {
   miscCatFilter: '',
   miscSearch: '',
   facPanelOpen: true,
+  dailyDate: null,          // YYYY-MM-DD (defaults to today)
+  dailyWorker: '전체',
+  dailySources: { fac: true, misc: true, log: true, task: true, gcal: false },
+  dailyGroupMode: true,     // true: 사무작업/현장작업 구분, false: 통합 목록
   photoCache: {},
   pendingPhotos: []
 };
@@ -1385,6 +1391,7 @@ function render(preserveScroll) {
     if (STATE.workSubTab === 'photos') hydrateVisiblePhotos();
   }
   else if (STATE.tab === 'misc') root.innerHTML = renderMisc();
+  else if (STATE.tab === 'daily') root.innerHTML = renderDaily();
 }
 
 /* ==========================================================================
@@ -1588,8 +1595,9 @@ function renderHome() {
     '<section class="card">' +
       '<div class="sec-head">' +
         '<h2 class="sec-title">📅 오늘 &amp; 7일 통합 일정 (작업·잡무·구글캘린더)</h2>' +
-        '<div style="display:flex;gap:6px;">' +
-          '<button type="button" class="btn btn-sm btn-soft" onclick="setTab(\'calendar\')">📅 캘린더 뷰</button>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+          '<button type="button" class="btn btn-sm btn-primary" onclick="STATE.dailyDate=STATE.data.today;setTab(\'daily\')">📋 일일일지</button>' +
+          '<button type="button" class="btn btn-sm btn-soft" onclick="setTab(\'calendar\')">📅 캘린더</button>' +
           '<button type="button" class="btn btn-sm" onclick="runCalendarSync()">🔄 동기화</button>' +
         '</div>' +
       '</div>' +
@@ -5266,6 +5274,821 @@ async function runPushWbs() {
     applyLoadedData(res.data, true);
     showToast('구글 캘린더에 신규 ' + res.added + '건 등록 완료!', 'ok');
   } catch (err) { showToast('등록 실패: ' + err.message, 'err'); }
+}
+
+/* ==========================================================================
+   10B. TAB 6: 일일일지 (자동 집계 · 개별 수정/삭제/추가 · 복사 · A4 인쇄)
+   ========================================================================== */
+function loadDailyStore() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.DAILY);
+    const obj = raw ? JSON.parse(raw) : {};
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveDailyStore(store) {
+  try { localStorage.setItem(STORAGE_KEYS.DAILY, JSON.stringify(store)); } catch (e) {}
+}
+
+function getDailyMetaDefaults() {
+  const store = loadDailyStore();
+  return {
+    dept: (store.__meta && store.__meta.dept) || '개발팀',
+    writer: (store.__meta && store.__meta.writer) || '문창민 매니저'
+  };
+}
+
+function setDailyMeta(field, value) {
+  const store = loadDailyStore();
+  if (!store.__meta) store.__meta = { dept: '개발팀', writer: '문창민 매니저' };
+  store.__meta[field] = String(value || '').trim();
+  saveDailyStore(store);
+}
+
+function getDailyDayState(ymd) {
+  const store = loadDailyStore();
+  const s = store[ymd];
+  return {
+    hidden: (s && s.hidden && typeof s.hidden === 'object') ? s.hidden : {},
+    edits: (s && s.edits && typeof s.edits === 'object') ? s.edits : {},
+    custom: {
+      today: (s && s.custom && Array.isArray(s.custom.today)) ? s.custom.today : [],
+      tomorrow: (s && s.custom && Array.isArray(s.custom.tomorrow)) ? s.custom.tomorrow : [],
+      notes: (s && s.custom && Array.isArray(s.custom.notes)) ? s.custom.notes : []
+    }
+  };
+}
+
+function updateDailyDayState(ymd, fn) {
+  const store = loadDailyStore();
+  const cur = getDailyDayState(ymd);
+  fn(cur);
+  store[ymd] = cur;
+  saveDailyStore(store);
+}
+
+function formatKoreanDateFull(ymd) {
+  const m = String(ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return ymd || '';
+  const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const dow = ['일', '월', '화', '수', '목', '금', '토'][dt.getDay()];
+  return m[1] + '년 ' + Number(m[2]) + '월 ' + Number(m[3]) + '일 ' + dow + '요일';
+}
+
+function normalizeWorkerKey(name) {
+  return String(name || '').replace(/\s+/g, '');
+}
+
+function dailyWorkerMatches(rawWorker, filter) {
+  const f = normalizeWorkerKey(filter);
+  if (!f || f === '전체') return true;
+  const rw = normalizeWorkerKey(rawWorker);
+  if (!rw) return true;
+  return rw.indexOf(f) !== -1 || f.indexOf(rw) !== -1;
+}
+
+function dailyProjectWorkerOk(filter) {
+  const f = normalizeWorkerKey(filter);
+  if (!f || f === '전체') return true;
+  return f.indexOf('문창민') !== -1 || '문창민매니저'.indexOf(f) !== -1;
+}
+
+function getDailyWorkerOptions() {
+  const d = STATE.data || {};
+  const set = {};
+  (d.facilityLogs || []).forEach(function (fl) {
+    String(fl.worker || '').split(/[,/]/).forEach(function (w) {
+      const tw = w.trim();
+      if (tw && tw.length <= 12) set[tw] = true;
+    });
+  });
+  (d.miscList || []).forEach(function (m) {
+    String(m.owner || '').split(/[,/]/).forEach(function (w) {
+      const tw = w.trim();
+      if (tw && tw.length <= 12) set[tw] = true;
+    });
+  });
+  if (!set['문창민 매니저']) set['문창민 매니저'] = true;
+  return ['전체'].concat(Object.keys(set).sort());
+}
+
+function inferDailyGroup(src, text) {
+  if (src === 'log' || src === 'task' || src === 'gcal') return 'office';
+  const s = String(text || '');
+  if (/기안|견적|구매요청|구매신청|발주|협조전|사업자|지출결의|서류|계획|도면|미팅|회의|점검표|문의|연락/.test(s) &&
+      !/용접|배선|설치|교체|가공|청소|조임|누수|수리|투광등|외등|용수/.test(s)) {
+    return 'office';
+  }
+  return 'field';
+}
+
+function oneLineClean(s) {
+  return String(s || '').trim().replace(/\n+/g, ' / ');
+}
+
+function cutDailyText(s, maxLen) {
+  const str = String(s || '');
+  const lim = maxLen || 220;
+  return str.length > lim ? str.slice(0, lim - 3) + '...' : str;
+}
+
+function buildDailyAutoItems(ymd) {
+  const d = STATE.data || {};
+  const tmr = addDays(ymd, 1);
+  const src = STATE.dailySources;
+  const wf = STATE.dailyWorker || '전체';
+  const prjOk = dailyProjectWorkerOk(wf);
+
+  const todayRaw = [];
+  const tmrRaw = [];
+  const notesRaw = [];
+
+  // Map misc items linked to facility logs on the same date so details are merged instead of duplicated
+  const linkedMiscByFacLog = {};
+  (d.miscList || []).forEach(function (m) {
+    if (m.facLogId) {
+      if (!linkedMiscByFacLog[m.facLogId]) linkedMiscByFacLog[m.facLogId] = [];
+      linkedMiscByFacLog[m.facLogId].push(m);
+    }
+  });
+
+  // 1) Facility Logs (설비일지) -> 오늘 실적
+  if (src.fac && Array.isArray(d.facilityLogs)) {
+    d.facilityLogs.forEach(function (fl) {
+      if (!fl || fl.date !== ymd) return;
+      if (!dailyWorkerMatches(fl.worker, wf)) return;
+      const baseDetail = oneLineClean(fl.detail || fl.reason || '');
+      let mergedDetail = baseDetail;
+      const linked = linkedMiscByFacLog[fl.id] || [];
+      linked.forEach(function (lm) {
+        const mc = oneLineClean(lm.content || '');
+        if (mc && mc !== baseDetail && mergedDetail.indexOf(mc) === -1) {
+          mergedDetail = mergedDetail ? (mergedDetail + ' / ' + mc) : mc;
+        }
+      });
+      const eqLabel = String(fl.stdName || fl.eqId || '').replace(/\s*\(EQ-[0-9]+\)$/, '').trim();
+      const head = '[' + (fl.workType || '설비') + '] ' + (eqLabel ? eqLabel + ' — ' : '');
+      const text = head + cutDailyText(mergedDetail, 260);
+      const note = [fl.status || '', fl.worker || ''].filter(Boolean).join('\n');
+      todayRaw.push({
+        key: 'fac:' + fl.id,
+        src: 'fac',
+        srcLabel: '설비 ' + fl.id,
+        refId: fl.eqId || fl.id,
+        text: text,
+        note: note,
+        group: inferDailyGroup('fac', text)
+      });
+    });
+  }
+
+  // 2) Misc / Purchase List (잡무·구매 — >> M/D 연속일정 자동 추출!)
+  if (src.misc && Array.isArray(d.miscList)) {
+    d.miscList.forEach(function (m) {
+      if (!m) return;
+      if (!dailyWorkerMatches(m.owner, wf)) return;
+      // Avoid duplicating if linked facLog is already included in today's facility logs
+      const facAlreadyShown = Boolean(src.fac && m.facLogId && (d.facilityLogs || []).some(function (fl) {
+        return fl && fl.id === m.facLogId && fl.date === ymd;
+      }));
+
+      const steps = parseMiscInlineSteps(m);
+      if (steps) {
+        steps.forEach(function (stp) {
+          if (stp.date === ymd && !facAlreadyShown) {
+            const label = (m.category || '잡무') + (stp.date === m.date ? '' : '·연속');
+            const detail = stp.detail || stp.topic || m.content;
+            const timeTag = stp.startTime ? ('[' + stp.startTime + (stp.endTime ? '~' + stp.endTime : '') + '] ') : '';
+            const text = '[' + label + '] ' + timeTag + cutDailyText(oneLineClean(detail), 240);
+            todayRaw.push({
+              key: 'misc:' + m.id + ':' + stp.date,
+              src: 'misc',
+              srcLabel: '잡무 ' + m.id,
+              refId: m.id,
+              text: text,
+              note: [m.status || '', m.owner || ''].filter(Boolean).join('\n'),
+              group: inferDailyGroup('misc', text)
+            });
+          }
+          if (stp.date === tmr && m.status !== '완료') {
+            const detailT = stp.detail || stp.topic || m.content;
+            const textT = '[' + (m.category || '잡무') + (stp.date === m.date ? '' : '·연속') + '] ' + cutDailyText(oneLineClean(detailT), 200);
+            tmrRaw.push({
+              key: 'tmr:misc:' + m.id + ':' + stp.date,
+              src: 'misc',
+              srcLabel: '잡무 ' + m.id,
+              refId: m.id,
+              text: textT,
+              note: [m.status || '', m.owner || ''].filter(Boolean).join('\n'),
+              group: inferDailyGroup('misc', textT)
+            });
+          }
+        });
+      } else {
+        if (m.date === ymd && !facAlreadyShown) {
+          const timeTag = m.startTime ? ('[' + m.startTime + (m.endTime ? '~' + m.endTime : '') + '] ') : '';
+          const text = '[' + (m.category || '잡무') + '] ' + timeTag + cutDailyText(oneLineClean(m.content), 260);
+          todayRaw.push({
+            key: 'misc:' + m.id,
+            src: 'misc',
+            srcLabel: '잡무 ' + m.id,
+            refId: m.id,
+            text: text,
+            note: [m.status || '', m.owner || ''].filter(Boolean).join('\n'),
+            group: inferDailyGroup('misc', text)
+          });
+        }
+        if (m.date === tmr && m.status !== '완료') {
+          const textT = '[' + (m.category || '잡무') + '] ' + cutDailyText(oneLineClean(m.content), 200);
+          tmrRaw.push({
+            key: 'tmr:misc:' + m.id,
+            src: 'misc',
+            srcLabel: '잡무 ' + m.id,
+            refId: m.id,
+            text: textT,
+            note: [m.status || '', m.owner || ''].filter(Boolean).join('\n'),
+            group: inferDailyGroup('misc', textT)
+          });
+        }
+      }
+    });
+  }
+
+  // 3) Project Progress Logs (진행로그_보고서) -> 오늘 실적
+  if (src.log && prjOk && Array.isArray(d.logs)) {
+    d.logs.forEach(function (l) {
+      if (!l || l.date !== ymd) return;
+      const body = [l.summary || '', oneLineClean(l.details || '')].filter(Boolean).join(' / ');
+      const text = '[프로젝트·' + (l.logType || '진행기록') + '] ' + (l.projectName || l.projectId || '') + ' — ' + cutDailyText(body, 220);
+      todayRaw.push({
+        key: 'log:' + l.id,
+        src: 'log',
+        srcLabel: '로그 ' + l.id,
+        refId: l.id,
+        text: text,
+        note: [l.projectId || '', l.taskId || ''].filter(Boolean).join('\n'),
+        group: 'office'
+      });
+    });
+  }
+
+  // 4) Project WBS Tasks (세부작업_WBS) -> 오늘 실적 & 명일계획
+  if (src.task && prjOk && Array.isArray(d.tasks)) {
+    d.tasks.forEach(function (t) {
+      if (!t) return;
+      const s = t.startDate || t.dueDate || '';
+      const e = t.dueDate || t.startDate || '';
+      const isToday = (s === ymd || e === ymd || (s && e && s <= ymd && e >= ymd && t.status === '진행중'));
+      const isTmr = (t.status !== '완료') && (s === tmr || e === tmr || (s && e && s <= tmr && e >= tmr));
+      const pct = (t.progress !== '' && t.progress !== undefined && t.progress !== null) ? (' (' + t.progress + '%)') : '';
+      if (isToday) {
+        const memoTxt = t.memo ? (' / ' + cutDailyText(oneLineClean(t.memo), 100)) : '';
+        todayRaw.push({
+          key: 'task:' + t.id,
+          src: 'task',
+          srcLabel: 'WBS ' + t.id,
+          refId: t.id,
+          text: '[프로젝트·WBS] ' + (t.projectName || t.projectId || '') + ' — ' + t.name + memoTxt,
+          note: (t.status || '') + pct + (t.projectId ? '\n' + t.projectId : ''),
+          group: 'office'
+        });
+      }
+      if (isTmr) {
+        tmrRaw.push({
+          key: 'tmr:task:' + t.id,
+          src: 'task',
+          srcLabel: 'WBS ' + t.id,
+          refId: t.id,
+          text: '[프로젝트] ' + (t.projectName || t.projectId || '') + ' — ' + t.name,
+          note: (t.status || '') + (t.projectId ? '\n' + t.projectId : ''),
+          group: 'office'
+        });
+      }
+    });
+  }
+
+  // 5) Google Calendar (옵션) -> 오늘 실적 & 명일계획
+  if (src.gcal && prjOk && Array.isArray(d.gcalEvents)) {
+    d.gcalEvents.forEach(function (ev) {
+      if (!ev) return;
+      const st = cleanHHMM(ev.startTime);
+      const et = cleanHHMM(ev.endTime);
+      const tTag = st ? ('[' + st + (et ? '~' + et : '') + '] ') : '';
+      if (ev.date === ymd) {
+        todayRaw.push({
+          key: 'gcal:' + ev.id,
+          src: 'gcal',
+          srcLabel: '일정',
+          refId: ev.id,
+          text: '[캘린더] ' + tTag + (ev.title || ''),
+          note: st ? (st + (et ? '~' + et : '')) : '종일',
+          group: 'office'
+        });
+      }
+      if (ev.date === tmr) {
+        tmrRaw.push({
+          key: 'tmr:gcal:' + ev.id,
+          src: 'gcal',
+          srcLabel: '일정',
+          refId: ev.id,
+          text: '[캘린더] ' + tTag + (ev.title || ''),
+          note: st ? (st + (et ? '~' + et : '')) : '종일',
+          group: 'office'
+        });
+      }
+    });
+  }
+
+  // 6) Active Projects -> 특기사항
+  const rankMap = { '진행중': 1, '계획중': 2, '보류': 3 };
+  (d.projects || []).filter(function (p) {
+    return p && p.id && p.status !== '완료' && p.status !== '종료' && p.status !== '취소';
+  }).sort(function (a, b) {
+    const ra = rankMap[a.status] || 4;
+    const rb = rankMap[b.status] || 4;
+    if (ra !== rb) return ra - rb;
+    return String(a.id).localeCompare(String(b.id));
+  }).forEach(function (p) {
+    const dueStr = p.dueDate ? ('\n~' + shortMD(p.dueDate)) : '';
+    notesRaw.push({
+      key: 'prj:' + p.id,
+      src: 'prj',
+      srcLabel: p.id,
+      refId: p.id,
+      text: '[' + p.id + '] ' + p.name + (p.note ? ' — ' + oneLineClean(p.note) : ''),
+      note: (p.status || '') + dueStr,
+      group: 'office'
+    });
+  });
+
+  return { today: todayRaw, tomorrow: tmrRaw, notes: notesRaw };
+}
+
+function buildDailyReportViewData(ymd) {
+  const auto = buildDailyAutoItems(ymd);
+  const st = getDailyDayState(ymd);
+
+  function mergeSection(secKey) {
+    const visible = [];
+    const hiddenList = [];
+    auto[secKey].forEach(function (item) {
+      if (st.hidden[item.key]) {
+        hiddenList.push(item);
+        return;
+      }
+      const ed = st.edits[item.key];
+      visible.push({
+        key: item.key,
+        src: item.src,
+        srcLabel: item.srcLabel,
+        refId: item.refId,
+        text: ed && ed.text !== undefined ? ed.text : item.text,
+        note: ed && ed.note !== undefined ? ed.note : item.note,
+        group: (ed && ed.group) ? ed.group : item.group,
+        isCustom: false,
+        isEdited: Boolean(ed)
+      });
+    });
+    st.custom[secKey].forEach(function (c) {
+      visible.push({
+        key: c.id,
+        src: 'custom',
+        srcLabel: '직접입력',
+        refId: c.id,
+        text: c.text || '',
+        note: c.note || '',
+        group: c.group || 'office',
+        isCustom: true,
+        isEdited: false
+      });
+    });
+    return { visible: visible, hidden: hiddenList };
+  }
+
+  return {
+    date: ymd,
+    tomorrowDate: addDays(ymd, 1),
+    today: mergeSection('today'),
+    tomorrow: mergeSection('tomorrow'),
+    notes: mergeSection('notes')
+  };
+}
+
+function toggleDailySource(key) {
+  STATE.dailySources[key] = !STATE.dailySources[key];
+  render(true);
+}
+
+function shiftDailyDate(delta) {
+  const base = STATE.dailyDate || (STATE.data && STATE.data.today) || toYMD(new Date());
+  STATE.dailyDate = addDays(base, delta);
+  render(false);
+}
+
+function hideOrDeleteDailyItem(sec, key, isCustom) {
+  const ymd = STATE.dailyDate || (STATE.data && STATE.data.today);
+  updateDailyDayState(ymd, function (st) {
+    if (isCustom) {
+      st.custom[sec] = st.custom[sec].filter(function (c) { return c.id !== key; });
+    } else {
+      st.hidden[key] = true;
+    }
+  });
+  render(true);
+  showToast(isCustom ? '항목을 삭제했습니다.' : '이 날짜 일지에서 제외했습니다. (언제든 복원 가능)');
+}
+
+function restoreHiddenDailySection(sec) {
+  const ymd = STATE.dailyDate || (STATE.data && STATE.data.today);
+  const view = buildDailyReportViewData(ymd);
+  updateDailyDayState(ymd, function (st) {
+    view[sec].hidden.forEach(function (item) { delete st.hidden[item.key]; });
+  });
+  render(true);
+  showToast('제외한 항목을 모두 복원했습니다.', 'ok');
+}
+
+function resetDailyDayOverrides() {
+  const ymd = STATE.dailyDate || (STATE.data && STATE.data.today);
+  if (!confirm(ymd + ' 일지의 수정·제외·직접추가 내용을 모두 지우고 자동 원본으로 되돌릴까요?')) return;
+  const store = loadDailyStore();
+  delete store[ymd];
+  saveDailyStore(store);
+  render(true);
+  showToast('자동 생성 원본으로 복원했습니다.', 'ok');
+}
+
+function openDailyItemSource(src, refId) {
+  if (src === 'misc') openMiscModal(refId);
+  else if (src === 'log') openLogModal(refId);
+  else if (src === 'task') openTaskModal(refId);
+  else if (src === 'prj') openProjectDetail(refId);
+  else if (src === 'fac') window.open(getFacilityHistoryUrl(refId), '_blank', 'noopener');
+}
+
+function openDailyEditModal(sec, key) {
+  const ymd = STATE.dailyDate || (STATE.data && STATE.data.today);
+  const view = buildDailyReportViewData(ymd);
+  const item = view[sec].visible.find(function (x) { return x.key === key; });
+  if (!item) return;
+
+  const showGroup = (sec !== 'notes');
+  const body =
+    (showGroup
+      ? '<div class="form-group"><label class="form-label">구분</label>' +
+        '<select class="select" id="dEdGroup">' +
+          '<option value="office"' + (item.group === 'office' ? ' selected' : '') + '>사무작업</option>' +
+          '<option value="field"' + (item.group === 'field' ? ' selected' : '') + '>현장작업</option>' +
+        '</select></div>'
+      : '') +
+    '<div class="form-group"><label class="form-label">내용</label>' +
+      '<textarea class="textarea" id="dEdText" rows="4">' + esc(item.text) + '</textarea>' +
+      '<div class="sec-sub" style="margin-top:4px;">※ 이 수정은 ' + esc(ymd) + ' 일일일지에만 반영되며, 원본 프로젝트/잡무 데이터는 바뀌지 않습니다.</div>' +
+    '</div>' +
+    '<div class="form-group"><label class="form-label">비고 (상태 · 담당자 등)</label>' +
+      '<textarea class="textarea" id="dEdNote" rows="2">' + esc(item.note) + '</textarea></div>';
+
+  const ftr =
+    (!item.isCustom && item.isEdited
+      ? '<button type="button" class="btn" style="margin-right:auto;" onclick="revertDailyItemEdit(\'' + esc(sec) + '\',\'' + esc(key) + '\')">↺ 원본복원</button>'
+      : '') +
+    '<button type="button" class="btn" onclick="closeModal()">취소</button>' +
+    '<button type="button" class="btn btn-primary" onclick="saveDailyItemEdit(\'' + esc(sec) + '\',\'' + esc(key) + '\',' + (item.isCustom ? 'true' : 'false') + ')">저장</button>';
+
+  showModal('✏️ 일지 항목 수정', body, ftr);
+}
+
+function saveDailyItemEdit(sec, key, isCustom) {
+  const ymd = STATE.dailyDate || (STATE.data && STATE.data.today);
+  const text = (document.getElementById('dEdText').value || '').trim();
+  const note = (document.getElementById('dEdNote').value || '').trim();
+  const grpEl = document.getElementById('dEdGroup');
+  const group = grpEl ? grpEl.value : 'office';
+  if (!text) { showToast('내용을 입력해 주세요.', 'err'); return; }
+
+  updateDailyDayState(ymd, function (st) {
+    if (isCustom) {
+      const target = st.custom[sec].find(function (c) { return c.id === key; });
+      if (target) { target.text = text; target.note = note; target.group = group; }
+    } else {
+      st.edits[key] = { text: text, note: note, group: group };
+    }
+  });
+  closeModal();
+  render(true);
+  showToast('일지 항목을 수정했습니다.', 'ok');
+}
+
+function revertDailyItemEdit(sec, key) {
+  const ymd = STATE.dailyDate || (STATE.data && STATE.data.today);
+  updateDailyDayState(ymd, function (st) { delete st.edits[key]; });
+  closeModal();
+  render(true);
+  showToast('자동 원본 내용으로 되돌렸습니다.');
+}
+
+function openDailyAddModal(sec) {
+  const secNames = { today: '금일실적', tomorrow: '명일계획', notes: '특기사항' };
+  const meta = getDailyMetaDefaults();
+  const showGroup = (sec !== 'notes');
+  const body =
+    (showGroup
+      ? '<div class="form-group"><label class="form-label">구분</label>' +
+        '<select class="select" id="dAddGroup">' +
+          '<option value="office">사무작업</option>' +
+          '<option value="field">현장작업</option>' +
+        '</select></div>'
+      : '') +
+    '<div class="form-group"><label class="form-label">내용 *</label>' +
+      '<textarea class="textarea" id="dAddText" rows="3" placeholder="예: 1라인 국소배기장치 배출구 점검"></textarea></div>' +
+    '<div class="form-group"><label class="form-label">비고 (선택)</label>' +
+      '<input class="input" id="dAddNote" value="' + esc(sec === 'today' ? meta.writer : '') + '" placeholder="예: 완료 / 문창민 매니저"></div>';
+
+  const ftr =
+    '<button type="button" class="btn" onclick="closeModal()">취소</button>' +
+    '<button type="button" class="btn btn-primary" onclick="saveDailyAddItem(\'' + esc(sec) + '\')">+ 추가</button>';
+
+  showModal('+ ' + (secNames[sec] || '') + ' 직접 추가', body, ftr);
+}
+
+function saveDailyAddItem(sec) {
+  const ymd = STATE.dailyDate || (STATE.data && STATE.data.today);
+  const text = (document.getElementById('dAddText').value || '').trim();
+  const note = (document.getElementById('dAddNote').value || '').trim();
+  const grpEl = document.getElementById('dAddGroup');
+  const group = grpEl ? grpEl.value : 'office';
+  if (!text) { showToast('내용을 입력해 주세요.', 'err'); return; }
+
+  updateDailyDayState(ymd, function (st) {
+    st.custom[sec].push({
+      id: 'cust-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
+      text: text,
+      note: note,
+      group: group
+    });
+  });
+  closeModal();
+  render(true);
+  showToast('항목을 추가했습니다.', 'ok');
+}
+
+function copyTextFallback(text, okMsg) {
+  function done() { showToast(okMsg || '복사되었습니다!', 'ok'); }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(function () {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); done(); } catch (e) { showToast('복사 권한이 필요합니다.', 'err'); }
+      document.body.removeChild(ta);
+    });
+  } else {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); done(); } catch (e) { showToast('복사 권한이 필요합니다.', 'err'); }
+    document.body.removeChild(ta);
+  }
+}
+
+function formatDailyLinesForExport(items, useGroups) {
+  if (!items.length) return [];
+  if (!useGroups) {
+    return items.map(function (it, i) {
+      return { text: (i + 1) + '. ' + it.text, note: it.note || '' };
+    });
+  }
+  const office = items.filter(function (x) { return x.group === 'office'; });
+  const field = items.filter(function (x) { return x.group !== 'office'; });
+  const out = [];
+  if (office.length) {
+    out.push({ text: '-. 사무작업', note: '' });
+    office.forEach(function (it, i) { out.push({ text: (i + 1) + '. ' + it.text, note: it.note || '' }); });
+  }
+  if (field.length) {
+    out.push({ text: '-. 현장작업', note: '' });
+    field.forEach(function (it, i) { out.push({ text: (i + 1) + '. ' + it.text, note: it.note || '' }); });
+  }
+  return out;
+}
+
+function copyDailyText() {
+  const ymd = STATE.dailyDate || (STATE.data && STATE.data.today);
+  const view = buildDailyReportViewData(ymd);
+  const meta = getDailyMetaDefaults();
+  const useGrp = STATE.dailyGroupMode;
+  const lines = [
+    '◆ 일일 업무 일지',
+    '부서: ' + meta.dept + ' | 작성자: ' + meta.writer + ' | 작성일: ' + formatKoreanDateFull(ymd),
+    '',
+    '[금일실적]'
+  ];
+  const tLines = formatDailyLinesForExport(view.today.visible, useGrp);
+  if (tLines.length) tLines.forEach(function (x) {
+    const nr = x.note ? (' (' + x.note.replace(/\n+/g, ' · ') + ')') : '';
+    lines.push(x.text + nr);
+  });
+  else lines.push('(없음)');
+
+  lines.push('', '[명일계획 (' + shortMD(view.tomorrowDate) + ')]');
+  const mLines = formatDailyLinesForExport(view.tomorrow.visible, false);
+  if (mLines.length) mLines.forEach(function (x) {
+    const nr = x.note ? (' (' + x.note.replace(/\n+/g, ' · ') + ')') : '';
+    lines.push(x.text + nr);
+  });
+  else lines.push('(없음)');
+
+  lines.push('', '[특기사항]');
+  const nLines = formatDailyLinesForExport(view.notes.visible, false);
+  if (nLines.length) nLines.forEach(function (x) {
+    const nr = x.note ? (' (' + x.note.replace(/\n+/g, ' · ') + ')') : '';
+    lines.push(x.text + nr);
+  });
+  else lines.push('(없음)');
+
+  copyTextFallback(lines.join('\n'), '일일업무일지 텍스트가 복사되었습니다! (카톡/메일 붙여넣기)');
+}
+
+function copyDailyTsv() {
+  const ymd = STATE.dailyDate || (STATE.data && STATE.data.today);
+  const view = buildDailyReportViewData(ymd);
+  const useGrp = STATE.dailyGroupMode;
+  function escTsv(v) { return String(v || '').replace(/\t/g, ' ').replace(/\n+/g, ' / '); }
+  const rows = [['구분', '내용', '비고'].join('\t')];
+  formatDailyLinesForExport(view.today.visible, useGrp).forEach(function (x, i) {
+    rows.push([i === 0 ? '금일실적' : '', escTsv(x.text), escTsv(x.note)].join('\t'));
+  });
+  formatDailyLinesForExport(view.tomorrow.visible, false).forEach(function (x, i) {
+    rows.push([i === 0 ? '명일계획' : '', escTsv(x.text), escTsv(x.note)].join('\t'));
+  });
+  formatDailyLinesForExport(view.notes.visible, false).forEach(function (x, i) {
+    rows.push([i === 0 ? '특기사항' : '', escTsv(x.text), escTsv(x.note)].join('\t'));
+  });
+  copyTextFallback(rows.join('\n'), '시트 붙여넣기용(TSV) 복사 완료! 엑셀/구글시트에 바로 붙여넣으세요.');
+}
+
+function renderDailyRowHtml(sec, item, num) {
+  const badgeClick = (item.src !== 'custom')
+    ? ' onclick="openDailyItemSource(\'' + esc(item.src) + '\',\'' + esc(item.refId) + '\')" title="원본 항목 열기"'
+    : '';
+  return '<tr>' +
+    '<td>' +
+      '<div class="daily-row-meta">' +
+        '<span class="daily-src-badge ' + esc(item.src) + '"' + badgeClick + '>' + esc(item.srcLabel) + (item.src !== 'custom' ? ' ↗' : '') + '</span>' +
+        (item.isEdited ? '<span class="pill pill-hold" style="font-size:9.5px;padding:1px 5px;">수정됨</span>' : '') +
+      '</div>' +
+      '<div class="daily-row-text">' + esc(num + '. ' + item.text) + '</div>' +
+    '</td>' +
+    '<td class="daily-row-note daily-col-note">' + esc(item.note || '') + '</td>' +
+    '<td class="daily-col-act">' +
+      '<div class="daily-row-btns">' +
+        '<button type="button" class="daily-mini-btn" title="수정" onclick="openDailyEditModal(\'' + esc(sec) + '\',\'' + esc(item.key) + '\')">✏️</button>' +
+        '<button type="button" class="daily-mini-btn del" title="' + (item.isCustom ? '삭제' : '일지에서 제외') + '" onclick="hideOrDeleteDailyItem(\'' + esc(sec) + '\',\'' + esc(item.key) + '\',' + (item.isCustom ? 'true' : 'false') + ')">✕</button>' +
+      '</div>' +
+    '</td>' +
+  '</tr>';
+}
+
+function renderDailySectionCard(sec, title, data, useGroups, emptyMsg) {
+  let bodyRows = '';
+  if (!data.visible.length) {
+    bodyRows = '<tr><td colspan="3" style="color:var(--text-muted);text-align:center;padding:14px;">' + esc(emptyMsg) + '</td></tr>';
+  } else if (useGroups) {
+    const office = data.visible.filter(function (x) { return x.group === 'office'; });
+    const field = data.visible.filter(function (x) { return x.group !== 'office'; });
+    if (office.length) {
+      bodyRows += '<tr class="daily-group-row"><td colspan="3">-. 사무작업 (' + office.length + ')</td></tr>';
+      bodyRows += office.map(function (it, i) { return renderDailyRowHtml(sec, it, i + 1); }).join('');
+    }
+    if (field.length) {
+      bodyRows += '<tr class="daily-group-row"><td colspan="3">-. 현장작업 (' + field.length + ')</td></tr>';
+      bodyRows += field.map(function (it, i) { return renderDailyRowHtml(sec, it, i + 1); }).join('');
+    }
+  } else {
+    bodyRows = data.visible.map(function (it, i) { return renderDailyRowHtml(sec, it, i + 1); }).join('');
+  }
+
+  const hiddenBar = data.hidden.length
+    ? '<div class="daily-hidden-bar">' +
+        '<span>제외한 자동 항목 <strong>' + data.hidden.length + '건</strong> 숨김 처리됨</span>' +
+        '<button type="button" class="btn btn-xs" onclick="restoreHiddenDailySection(\'' + esc(sec) + '\')">↺ 모두 복원</button>' +
+      '</div>'
+    : '';
+
+  return '<div class="daily-sec-card">' +
+    '<div class="daily-sec-hdr">' +
+      '<div class="daily-sec-title">' + esc(title) + ' <span class="sec-sub tabular">(' + data.visible.length + '건)</span></div>' +
+      '<button type="button" class="btn btn-xs btn-soft daily-no-print" onclick="openDailyAddModal(\'' + esc(sec) + '\')">+ 직접 추가</button>' +
+    '</div>' +
+    '<table class="daily-table">' +
+      '<thead><tr><th>내용</th><th class="daily-col-note" style="width:104px;">비고</th><th class="daily-col-act" style="width:68px;text-align:right;">편집</th></tr></thead>' +
+      '<tbody>' + bodyRows + '</tbody>' +
+    '</table>' +
+    hiddenBar +
+  '</div>';
+}
+
+function renderDaily() {
+  const d = STATE.data;
+  if (!STATE.dailyDate) STATE.dailyDate = d.today || toYMD(new Date());
+  const ymd = STATE.dailyDate;
+  const view = buildDailyReportViewData(ymd);
+  const meta = getDailyMetaDefaults();
+  const workers = getDailyWorkerOptions();
+  const workerOpts = workers.map(function (w) {
+    return '<option value="' + esc(w) + '"' + (STATE.dailyWorker === w ? ' selected' : '') + '>' + esc(w) + '</option>';
+  }).join('');
+
+  const s = STATE.dailySources;
+  const facCnt = view.today.visible.filter(function (x) { return x.src === 'fac'; }).length;
+  const miscCnt = view.today.visible.filter(function (x) { return x.src === 'misc'; }).length;
+  const prjCnt = view.today.visible.filter(function (x) { return x.src === 'log' || x.src === 'task'; }).length;
+  const hasOverrides = Boolean(
+    view.today.hidden.length || view.tomorrow.hidden.length || view.notes.hidden.length ||
+    view.today.visible.some(function (x) { return x.isEdited || x.isCustom; }) ||
+    view.tomorrow.visible.some(function (x) { return x.isEdited || x.isCustom; }) ||
+    view.notes.visible.some(function (x) { return x.isEdited || x.isCustom; })
+  );
+
+  return '' +
+    '<div class="card daily-no-print" style="margin-bottom:12px;">' +
+      '<div class="daily-toolbar">' +
+        '<div class="daily-date-row">' +
+          '<button type="button" class="btn btn-sm" onclick="shiftDailyDate(-1)">◀ 전날</button>' +
+          '<input type="date" class="input daily-date-input tabular" value="' + esc(ymd) + '" onchange="if(this.value){STATE.dailyDate=this.value;render(false);}">' +
+          '<button type="button" class="btn btn-sm" onclick="shiftDailyDate(1)">다음날 ▶</button>' +
+          '<button type="button" class="btn btn-sm btn-soft" onclick="STATE.dailyDate=STATE.data.today;render(false)">오늘</button>' +
+          '<select class="select" style="width:auto;min-width:120px;padding:6px 10px;margin-left:auto;" onchange="STATE.dailyWorker=this.value;render(true)">' + workerOpts + '</select>' +
+        '</div>' +
+        '<div class="daily-filter-row">' +
+          '<button type="button" class="daily-chip ' + (s.log ? 'active' : '') + '" onclick="toggleDailySource(\'log\')">📝 진행로그</button>' +
+          '<button type="button" class="daily-chip ' + (s.task ? 'active' : '') + '" onclick="toggleDailySource(\'task\')">✅ WBS작업</button>' +
+          '<button type="button" class="daily-chip ' + (s.misc ? 'active' : '') + '" onclick="toggleDailySource(\'misc\')">🧰 잡무·구매</button>' +
+          '<button type="button" class="daily-chip ' + (s.fac ? 'active' : '') + '" onclick="toggleDailySource(\'fac\')">🏭 설비일지</button>' +
+          '<button type="button" class="daily-chip ' + (s.gcal ? 'active' : '') + '" onclick="toggleDailySource(\'gcal\')">📅 캘린더</button>' +
+          '<button type="button" class="daily-chip ' + (STATE.dailyGroupMode ? 'active' : '') + '" onclick="STATE.dailyGroupMode=!STATE.dailyGroupMode;render(true)">' +
+            (STATE.dailyGroupMode ? '📂 사무/현장 구분' : '📋 통합 목록') +
+          '</button>' +
+        '</div>' +
+        '<div class="daily-actions-row">' +
+          '<div class="daily-actions-left">' +
+            '<button type="button" class="btn btn-sm btn-primary" onclick="copyDailyText()">📋 텍스트 복사</button>' +
+            '<button type="button" class="btn btn-sm" onclick="copyDailyTsv()">📊 시트용 복사</button>' +
+            '<button type="button" class="btn btn-sm btn-soft" onclick="window.print()">🖨️ A4 인쇄/PDF</button>' +
+          '</div>' +
+          '<div class="daily-actions-right">' +
+            (hasOverrides ? '<button type="button" class="btn btn-xs" onclick="resetDailyDayOverrides()">↺ 원본 초기화</button>' : '') +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="daily-summary-bar" style="margin-bottom:0;">' +
+        '<span>📌 금일실적 총 <strong>' + view.today.visible.length + '건</strong></span>' +
+        '<span>· 프로젝트 <strong>' + prjCnt + '</strong></span>' +
+        '<span>· 잡무 <strong>' + miscCnt + '</strong></span>' +
+        '<span>· 설비 <strong>' + facCnt + '</strong></span>' +
+        '<span style="margin-left:auto;font-size:11.5px;color:var(--text-muted);">※ 수정·제외(✕)·직접추가는 일지에만 반영</span>' +
+      '</div>' +
+    '</div>' +
+
+    '<div class="daily-paper">' +
+      '<h1 class="daily-paper-title">◆ 일일 업무 일지</h1>' +
+      '<table class="daily-meta-table">' +
+        '<tr>' +
+          '<th style="width:68px;">부 서</th>' +
+          '<td class="left"><input class="daily-meta-input" value="' + esc(meta.dept) + '" onchange="setDailyMeta(\'dept\',this.value)" placeholder="개발팀"></td>' +
+          '<th rowspan="3" style="width:32px;line-height:1.4;">결<br>재</th>' +
+          '<th style="width:64px;">담 당</th>' +
+          '<th style="width:64px;">매니저</th>' +
+          '<th style="width:68px;">책임매니저</th>' +
+          '<th style="width:64px;">팀 장</th>' +
+        '</tr>' +
+        '<tr>' +
+          '<th>작성자</th>' +
+          '<td class="left"><input class="daily-meta-input" value="' + esc(meta.writer) + '" onchange="setDailyMeta(\'writer\',this.value)" placeholder="문창민 매니저"></td>' +
+          '<td rowspan="2" class="daily-sign-cell"></td>' +
+          '<td rowspan="2" class="daily-sign-cell"></td>' +
+          '<td rowspan="2" class="daily-sign-cell"></td>' +
+          '<td rowspan="2" class="daily-sign-cell"></td>' +
+        '</tr>' +
+        '<tr>' +
+          '<th>작성일</th>' +
+          '<td class="left tabular" style="font-weight:700;">' + esc(formatKoreanDateFull(ymd)) + '</td>' +
+        '</tr>' +
+      '</table>' +
+
+      renderDailySectionCard('today', '금일실적', view.today, STATE.dailyGroupMode, '이 날짜에 등록된 업무가 없습니다. [+ 직접 추가]를 눌러 기록할 수 있습니다.') +
+      renderDailySectionCard('tomorrow', '명일계획 (' + shortMD(view.tomorrowDate) + ' ' + dowKr(view.tomorrowDate) + ')', view.tomorrow, false, '내일 예정된 미완료 작업·잡무가 없습니다.') +
+      renderDailySectionCard('notes', '특기사항 (진행중·계획중 프로젝트)', view.notes, false, '표시할 프로젝트가 없습니다.') +
+    '</div>';
 }
 
 /* ==========================================================================
