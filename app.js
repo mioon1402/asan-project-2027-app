@@ -1380,6 +1380,10 @@ function render(preserveScroll) {
     STATE.calScrollTop = prevTg.scrollTop;
   }
   const root = document.getElementById('appRoot');
+  const mainEl = root && root.closest ? root.closest('.main') : null;
+  if (mainEl) {
+    mainEl.classList.toggle('is-cal-wide', STATE.tab === 'calendar' && Boolean(STATE.calBacklogOpen));
+  }
   if (STATE.tab === 'home') root.innerHTML = renderHome();
   else if (STATE.tab === 'calendar') {
     root.innerHTML = renderCalendar();
@@ -2301,6 +2305,9 @@ function renderCalendar() {
         '<button type="button" class="cal-src-chip ' + (STATE.calSources.misc ? 'on-misc' : '') + '" onclick="toggleCalSource(\'misc\')"><span class="cal-hide-mobile">🧰 잡무·구매기록</span><span class="cal-only-mobile">🧰 잡무</span></button>' +
         '<button type="button" class="cal-src-chip ' + (STATE.calSources.gcal ? 'on-gcal' : '') + '" onclick="toggleCalSource(\'gcal\')"><span class="cal-hide-mobile">📅 구글캘린더</span><span class="cal-only-mobile">📅 구글</span></button>' +
         '<button type="button" class="cal-src-chip ' + (STATE.calHideDone ? 'on-filter' : '') + '" onclick="STATE.calHideDone=!STATE.calHideDone;render(true)">' + (STATE.calHideDone ? '✓ 미완료만' : '완료포함') + '</button>' +
+        '<button type="button" class="cal-src-chip ' + (STATE.calBacklogOpen ? 'on-misc' : '') + '" onclick="toggleCalBacklog()" title="미완료·시간 미지정 잡무/작업을 오른쪽에 띄워 캘린더로 드래그 배정합니다">' +
+          '📌 대기 ' + getCalBacklogItems('untimed').length +
+        '</button>' +
         mobileTimeQuickChips +
       '</div>' +
       '<button type="button" class="btn btn-sm btn-primary cal-hide-mobile" onclick="openQuickCalCreateModal(\'' + esc(curYMD) + '\', \'\', \'\')">+ 일정 추가</button>' +
@@ -2310,7 +2317,169 @@ function renderCalendar() {
       '<span>' + tipText + '</span>' +
       zoomControls +
     '</div>' +
-    bodyHtml;
+    '<div class="cal-split-layout ' + (STATE.calBacklogOpen ? 'has-backlog' : '') + '">' +
+      '<div style="min-width:0;">' + bodyHtml + '</div>' +
+      (STATE.calBacklogOpen ? renderCalBacklogPanel() : '') +
+    '</div>';
+}
+
+function getCalBacklogItems(filterOverride) {
+  const d = STATE.data || {};
+  const flt = filterOverride || STATE.calBacklogFilter || 'untimed';
+  const q = (STATE.calBacklogSearch || '').trim().toLowerCase();
+  const list = [];
+
+  (d.miscList || []).forEach(function (m) {
+    if (!m || m.status === '완료') return;
+    const hasDate = Boolean(m.date);
+    const hasTime = Boolean(cleanHHMM(m.startTime));
+    if (flt === 'nodate' && hasDate) return;
+    if (flt === 'untimed' && hasTime) return;
+    if (flt === 'task') return;
+    const title = firstLine(m.content || '') || m.id;
+    const hay = (m.id + ' ' + (m.category || '') + ' ' + (m.content || '') + ' ' + (m.owner || '')).toLowerCase();
+    if (q && hay.indexOf(q) === -1) return;
+    list.push({
+      uid: 'bl:misc:' + m.id,
+      kind: 'misc',
+      id: m.id,
+      baseId: m.id,
+      icon: '🧰',
+      shortTitle: title,
+      category: m.category || '잡무',
+      status: m.status || '진행중',
+      owner: m.owner || '',
+      startDate: m.date || '',
+      dueDate: m.date || '',
+      isTimed: hasTime,
+      startMins: hasTime ? timeToMins(m.startTime) : 0,
+      endMins: hasTime ? timeToMins(m.endTime || minsToTime(Math.min(1440, timeToMins(m.startTime) + 60))) : 60,
+      startTime: m.startTime || '',
+      endTime: m.endTime || ''
+    });
+  });
+
+  (d.tasks || []).forEach(function (t) {
+    if (!t || t.status === '완료') return;
+    const hasDate = Boolean(t.startDate || t.dueDate);
+    const hasTime = Boolean(cleanHHMM(t.startTime));
+    if (flt === 'nodate' && hasDate) return;
+    if (flt === 'untimed' && hasTime) return;
+    if (flt === 'misc') return;
+    const hay = (t.id + ' ' + (t.projectId || '') + ' ' + (t.projectName || '') + ' ' + (t.name || '')).toLowerCase();
+    if (q && hay.indexOf(q) === -1) return;
+    list.push({
+      uid: 'bl:task:' + t.id,
+      kind: 'task',
+      id: t.id,
+      icon: '📌',
+      shortTitle: t.name || t.id,
+      category: t.projectId || 'WBS',
+      status: (t.delayStatus === '지연' ? '지연' : (t.status || '진행중')),
+      owner: '',
+      startDate: t.startDate || t.dueDate || '',
+      dueDate: t.dueDate || t.startDate || '',
+      isTimed: hasTime,
+      startMins: hasTime ? timeToMins(t.startTime) : 0,
+      endMins: hasTime ? timeToMins(t.endTime || minsToTime(Math.min(1440, timeToMins(t.startTime) + 60))) : 60,
+      startTime: t.startTime || '',
+      endTime: t.endTime || ''
+    });
+  });
+
+  // Sort: dateless first, then oldest/delayed first
+  list.sort(function (a, b) {
+    if (!a.startDate && b.startDate) return -1;
+    if (a.startDate && !b.startDate) return 1;
+    if (a.startDate !== b.startDate) return String(a.startDate).localeCompare(String(b.startDate));
+    return a.kind === 'misc' ? -1 : 1;
+  });
+  return list;
+}
+
+function findCalBacklogItemByUid(uid) {
+  if (!uid || String(uid).indexOf('bl:') !== 0) return null;
+  const all = getCalBacklogItems('open');
+  for (let i = 0; i < all.length; i++) {
+    if (all[i].uid === uid) return all[i];
+  }
+  return null;
+}
+
+function buildCalBacklogListHtml() {
+  const items = getCalBacklogItems();
+  if (!items.length) {
+    return '<div class="cal-backlog-empty">표시할 미배정·미완료 항목이 없습니다. 🎉</div>';
+  }
+  return items.map(function (it) {
+    const isTask = it.kind === 'task';
+    const timeTag = !it.startDate
+      ? '<span class="cal-bl-tag danger">날짜미지정</span>'
+      : (!it.isTimed ? '<span class="cal-bl-tag warn">시간미지정</span>' : '<span class="cal-bl-tag">' + esc(it.startTime) + '</span>');
+    return '<div class="cal-backlog-item ' + (isTask ? 'is-task' : '') + '" data-cal-chip-uid="' + esc(it.uid) + '" data-cal-on-date="' + esc(it.startDate || '') + '" data-cal-backlog="1" title="캘린더로 드래그해 날짜·시간 배정 / 클릭하여 수정">' +
+      '<div class="cal-bl-top">' +
+        '<div class="cal-bl-badges">' +
+          '<span class="cal-bl-tag">' + esc(it.icon + ' ' + it.category) + '</span>' +
+          timeTag +
+          (it.status === '지연' || it.status === '부품대기' ? '<span class="cal-bl-tag danger">' + esc(it.status) + '</span>' : '') +
+        '</div>' +
+        '<span class="cal-chip-grip" style="opacity:0.55;font-size:12px;">⠿</span>' +
+      '</div>' +
+      '<div class="cal-bl-title">' + esc(it.shortTitle) + '</div>' +
+      '<div class="cal-bl-meta">' +
+        '<span class="tabular">' + esc(it.startDate ? shortMD(it.startDate) : '미배정') + (it.owner ? ' · ' + it.owner : '') + '</span>' +
+        '<span>' + esc(it.id) + '</span>' +
+      '</div>' +
+    '</div>';
+  }).join('');
+}
+
+function updateCalBacklogListOnly() {
+  const el = document.getElementById('calBacklogListBody');
+  if (el) el.innerHTML = buildCalBacklogListHtml();
+}
+
+function toggleCalBacklog() {
+  STATE.calBacklogOpen = !STATE.calBacklogOpen;
+  render(true);
+}
+
+function setCalBacklogFilter(f) {
+  STATE.calBacklogFilter = f;
+  render(true);
+}
+
+function renderCalBacklogPanel() {
+  const f = STATE.calBacklogFilter || 'untimed';
+  const cntUntimed = getCalBacklogItems('untimed').length;
+  const cntNodate = getCalBacklogItems('nodate').length;
+  const cntOpen = getCalBacklogItems('open').length;
+  const cntMisc = getCalBacklogItems('misc').length;
+  const cntTask = getCalBacklogItems('task').length;
+
+  return '<aside class="cal-backlog-panel" id="calBacklogPanel">' +
+    '<div class="cal-backlog-hdr">' +
+      '<div class="cal-backlog-title">📌 대기·미완료 <span class="sec-sub tabular">(' + cntOpen + ')</span></div>' +
+      '<div style="display:flex;gap:4px;">' +
+        '<button type="button" class="btn btn-xs btn-soft" onclick="openMiscModal()">+ 잡무</button>' +
+        '<button type="button" class="btn btn-xs" onclick="toggleCalBacklog()" title="패널 닫기">✕</button>' +
+      '</div>' +
+    '</div>' +
+    '<div class="cal-backlog-filters">' +
+      '<button type="button" class="cal-bl-chip ' + (f === 'untimed' ? 'active' : '') + '" onclick="setCalBacklogFilter(\'untimed\')">시간미지정 ' + cntUntimed + '</button>' +
+      '<button type="button" class="cal-bl-chip ' + (f === 'nodate' ? 'active' : '') + '" onclick="setCalBacklogFilter(\'nodate\')">날짜없음 ' + cntNodate + '</button>' +
+      '<button type="button" class="cal-bl-chip ' + (f === 'misc' ? 'active' : '') + '" onclick="setCalBacklogFilter(\'misc\')">잡무 ' + cntMisc + '</button>' +
+      '<button type="button" class="cal-bl-chip ' + (f === 'task' ? 'active' : '') + '" onclick="setCalBacklogFilter(\'task\')">작업 ' + cntTask + '</button>' +
+      '<button type="button" class="cal-bl-chip ' + (f === 'open' ? 'active' : '') + '" onclick="setCalBacklogFilter(\'open\')">전체 ' + cntOpen + '</button>' +
+    '</div>' +
+    '<div class="cal-backlog-search">' +
+      '<input class="input" placeholder="잡무·작업 검색..." value="' + esc(STATE.calBacklogSearch) + '" oninput="STATE.calBacklogSearch=this.value;updateCalBacklogListOnly()">' +
+    '</div>' +
+    '<div class="cal-backlog-list" id="calBacklogListBody">' +
+      buildCalBacklogListHtml() +
+    '</div>' +
+    '<div class="cal-backlog-hint">🖱️ 끌어다 월간 날짜·일간 10분 칸에 놓으면 자동 배정!</div>' +
+  '</aside>';
 }
 
 function renderDayChainNavPills(it, onDate) {
@@ -2890,6 +3059,9 @@ function afterCalendarRender(preserveScroll) {
 let CAL_DRAG = null;
 
 function findCalItemByUid(uid) {
+  if (uid && String(uid).indexOf('bl:') === 0) {
+    return findCalBacklogItemByUid(uid);
+  }
   const all = getUnifiedCalItems(false);
   for (let i = 0; i < all.length; i++) {
     if (all[i].uid === uid) return all[i];
@@ -2960,6 +3132,14 @@ function openCalItemModal(uid) {
 }
 
 function handleCalItemClickAction(uid, onDate) {
+  if (uid && String(uid).indexOf('bl:') === 0) {
+    const bit = findCalBacklogItemByUid(uid);
+    if (bit) {
+      if (bit.kind === 'misc') openMiscModal(bit.id);
+      else if (bit.kind === 'task') openTaskModal(bit.id);
+    }
+    return;
+  }
   if (STATE.calLinkMode) {
     handleCalLinkModeClick(uid);
     return;
@@ -2986,11 +3166,14 @@ function applyOptimisticScheduleUpdate(item, next) {
     const origS = t.startDate || t.dueDate;
     const origE = t.dueDate || t.startDate || origS;
     let newS = origS, newE = origE;
-    if (typeof next.deltaDays === 'number' && next.deltaDays !== 0) {
+    if (!origS && next.date) {
+      newS = next.date;
+      newE = next.date;
+    } else if (typeof next.deltaDays === 'number' && next.deltaDays !== 0 && origS) {
       newS = addDays(origS, next.deltaDays);
       newE = addDays(origE, next.deltaDays);
     } else if (next.date) {
-      const span = Math.max(0, diffDays(origE, origS));
+      const span = origS ? Math.max(0, diffDays(origE, origS)) : 0;
       newS = next.date;
       newE = addDays(next.date, span);
     }
@@ -3425,7 +3608,9 @@ function isInsideOverlayOrPanel(target) {
           e.clientX,
           e.clientY,
           CAL_DRAG.item.icon + ' ' + CAL_DRAG.item.shortTitle,
-          '📅 ' + CAL_DRAG.originDate + ' → ' + tDate + ' (' + dowKr(tDate) + ')'
+          CAL_DRAG.originDate
+            ? ('📅 ' + CAL_DRAG.originDate + ' → ' + tDate + ' (' + dowKr(tDate) + ')')
+            : ('📅 ' + tDate + ' (' + dowKr(tDate) + ') · 날짜 배정')
         );
       } else if (alldayCell) {
         const tDate = alldayCell.getAttribute('data-cal-allday-date');
@@ -3550,7 +3735,7 @@ function isInsideOverlayOrPanel(target) {
 
     if (st.mode === 'chip-drag') {
       if (st.targetMode === 'month' && st.targetDate && st.targetDate !== st.originDate) {
-        const delta = diffDays(st.targetDate, st.originDate);
+        const delta = st.originDate ? diffDays(st.targetDate, st.originDate) : 0;
         const payload = applyOptimisticScheduleUpdate(st.item, {
           date: st.targetDate,
           deltaDays: delta
@@ -3558,7 +3743,7 @@ function isInsideOverlayOrPanel(target) {
         persistScheduleChange(payload);
       } else if (st.targetMode === 'allday' && st.targetDate) {
         if (st.targetDate !== st.originDate || st.item.isTimed) {
-          const delta = diffDays(st.targetDate, st.originDate);
+          const delta = st.originDate ? diffDays(st.targetDate, st.originDate) : 0;
           const payload = applyOptimisticScheduleUpdate(st.item, {
             date: st.targetDate,
             deltaDays: delta,
@@ -3567,7 +3752,7 @@ function isInsideOverlayOrPanel(target) {
           persistScheduleChange(payload);
         }
       } else if (st.targetMode === 'track' && st.targetDate && st.curStart !== null) {
-        const delta = diffDays(st.targetDate, st.originDate);
+        const delta = st.originDate ? diffDays(st.targetDate, st.originDate) : 0;
         const payload = applyOptimisticScheduleUpdate(st.item, {
           date: st.targetDate,
           deltaDays: delta,
@@ -4169,7 +4354,7 @@ function renderMisc() {
    ========================================================================== */
 function showModal(title, bodyHtml, footerHtml) {
   document.getElementById('modalRoot').innerHTML =
-    '<div class="modal-backdrop" onclick="if(event.target===this)closeModal()">' +
+    '<div class="modal-backdrop">' +
       '<div class="modal-sheet">' +
         '<div class="modal-hdr"><h3 class="modal-title">' + title + '</h3><button type="button" class="icon-btn" style="width:32px;height:32px;" onclick="closeModal()">✕</button></div>' +
         '<div class="modal-body">' + bodyHtml + '</div>' +
