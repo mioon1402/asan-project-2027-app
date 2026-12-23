@@ -6006,6 +6006,50 @@ function renderDailySheetSectionRows(secKey, label, data, useGroups, minRows, ro
   }).join('');
 }
 
+function fitDailyPrintToOnePage() {
+  const wrap = document.querySelector('.daily-sheet-wrap');
+  if (!wrap) return;
+  const rows = wrap.querySelectorAll('.daily-form-table tbody tr');
+  let estPt = 112; // title + meta/approval + table thead
+  rows.forEach(function (tr) {
+    const minH = tr.classList.contains('sec-today') ? 20.5 : 17.5;
+    const txtEl = tr.querySelector('.daily-cell-text');
+    const txt = txtEl ? (txtEl.textContent || '') : '';
+    const noteEl = tr.querySelector('.daily-note-cell');
+    const note = noteEl ? (noteEl.textContent || '') : '';
+    // Estimate visual line count at 8.5pt Korean width (~40 chars per content row, ~13 chars per note row)
+    const contentLines = txt.split('\n').reduce(function (acc, seg) {
+      let w = 0;
+      for (let i = 0; i < seg.length; i++) w += seg.charCodeAt(i) > 127 ? 1 : 0.55;
+      return acc + Math.max(1, Math.ceil(w / 40));
+    }, 0);
+    const noteLines = note ? note.split('\n').reduce(function (acc, seg) {
+      let w = 0;
+      for (let i = 0; i < seg.length; i++) w += seg.charCodeAt(i) > 127 ? 1 : 0.55;
+      return acc + Math.max(1, Math.ceil(w / 12));
+    }, 0) : 1;
+    const lines = Math.max(1, contentLines, noteLines);
+    estPt += Math.max(minH, lines * 11 + 4);
+  });
+  const maxPt = 760; // safely within A4 portrait printable height (281mm ~= 796pt)
+  const zoom = estPt > maxPt ? Math.max(0.55, Number((maxPt / estPt).toFixed(3))) : 1;
+  document.documentElement.style.setProperty('--daily-print-zoom', String(zoom));
+}
+
+function resetDailyPrintZoom() {
+  document.documentElement.style.removeProperty('--daily-print-zoom');
+}
+
+function printDailyReport() {
+  fitDailyPrintToOnePage();
+  window.print();
+}
+
+window.addEventListener('beforeprint', function () {
+  if (STATE.tab === 'daily') fitDailyPrintToOnePage();
+});
+window.addEventListener('afterprint', resetDailyPrintZoom);
+
 function renderDaily() {
   const d = STATE.data;
   if (!STATE.dailyDate) STATE.dailyDate = d.today || toYMD(new Date());
@@ -6079,7 +6123,7 @@ function renderDaily() {
         '</div>' +
         '<div class="daily-actions-row">' +
           '<div class="daily-actions-left">' +
-            '<button type="button" class="btn btn-sm btn-primary" onclick="window.print()">🖨️ A4 인쇄 / PDF</button>' +
+            '<button type="button" class="btn btn-sm btn-primary" onclick="printDailyReport()">🖨️ A4 인쇄 / PDF</button>' +
             '<button type="button" class="btn btn-sm" onclick="copyDailyText()">📋 텍스트 복사</button>' +
             '<button type="button" class="btn btn-sm" onclick="copyDailyTsv()">📊 시트용 복사</button>' +
           '</div>' +

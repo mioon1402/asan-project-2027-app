@@ -2549,13 +2549,15 @@ tr.g-row-task td.sticky-col { background: #ffffff; color: #334155; }
 @media print {
   @page {
     size: A4 portrait;
-    margin: 12mm 11mm;
+    margin: 8mm 9mm;
   }
   html, body {
     background: #ffffff !important;
     color: #000000 !important;
     margin: 0 !important;
     padding: 0 !important;
+    height: auto !important;
+    min-height: 0 !important;
   }
   .topbar, .bottom-nav, .fab, .fab-menu, .toast, #authOverlay, #connErrorCard,
   #modalSettings, #modalRoot, #lightboxRoot, #calDragGhost,
@@ -2571,52 +2573,98 @@ tr.g-row-task td.sticky-col { background: #ffffff; color: #334155; }
     border: none !important;
     box-shadow: none !important;
     padding: 0 !important;
+    margin: 0 !important;
     border-radius: 0 !important;
     overflow: visible !important;
+    page-break-after: avoid !important;
+    break-after: avoid !important;
   }
   .daily-sheet-wrap {
     min-width: 0 !important;
     width: 100% !important;
+    zoom: var(--daily-print-zoom, 1);
   }
-  .daily-form-table thead th {
-    background: #ddebf7 !important;
+  .daily-paper-title {
+    font-size: 17.5pt !important;
+    line-height: 1.2 !important;
+    margin: 0 0 4pt !important;
+  }
+  .daily-top-flex {
+    margin-bottom: 5pt !important;
+    gap: 8pt !important;
+  }
+  .daily-meta-plain th,
+  .daily-meta-plain td,
+  .daily-meta-input {
+    font-size: 10.5pt !important;
+    line-height: 1.22 !important;
+    padding: 1.2pt 3pt !important;
+  }
+  .daily-meta-plain th { width: 62pt !important; }
+  .daily-approval-table th {
+    background: #f1f5f9 !important;
+    font-size: 8.5pt !important;
+    height: 16pt !important;
+    min-width: 52pt !important;
+    padding: 1.5pt 4pt !important;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
-  .daily-approval-table th {
-    background: #f1f5f9 !important;
+  .daily-approval-table td.daily-sign-cell {
+    height: 30pt !important;
+    min-width: 52pt !important;
+  }
+  .daily-form-table thead th {
+    background: #ddebf7 !important;
+    font-size: 10.5pt !important;
+    height: 21pt !important;
+    padding: 1.5pt 4pt !important;
+    border-top: 1.4pt solid #000000 !important;
+    border-bottom: 1.4pt solid #000000 !important;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
   .daily-form-table td.daily-cat-cell {
     background: #f8fafc !important;
+    font-size: 10pt !important;
+    padding: 2pt 3pt !important;
+    border-left: 1.4pt solid #000000 !important;
+    border-right: 0.75pt solid #000000 !important;
+    border-bottom: 1.4pt solid #000000 !important;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
-  .daily-form-table,
-  .daily-approval-table {
-    border: 1.5pt solid #000000 !important;
-  }
-  .daily-form-table thead th {
-    border-top: 1.5pt solid #000000 !important;
-    border-bottom: 1.5pt solid #000000 !important;
-  }
-  .daily-form-table td.daily-cat-cell {
-    border-left: 1.5pt solid #000000 !important;
-    border-right: 0.75pt solid #000000 !important;
-    border-bottom: 1.5pt solid #000000 !important;
-  }
   .daily-form-table td.daily-content-cell {
+    font-size: 8.5pt !important;
+    line-height: 1.24 !important;
+    padding: 1.6pt 5pt !important;
     border-right: 0.75pt solid #000000 !important;
     border-bottom: 0.5pt solid #444444 !important;
   }
   .daily-form-table td.daily-note-cell {
-    border-right: 1.5pt solid #000000 !important;
+    font-size: 7.8pt !important;
+    line-height: 1.2 !important;
+    padding: 1.6pt 4pt !important;
+    border-right: 1.4pt solid #000000 !important;
     border-bottom: 0.5pt solid #444444 !important;
+  }
+  .daily-form-table tr.sec-today > td.daily-content-cell,
+  .daily-form-table tr.sec-today > td.daily-note-cell {
+    height: 20.5pt !important;
+  }
+  .daily-form-table tr.sec-tomorrow > td.daily-content-cell,
+  .daily-form-table tr.sec-tomorrow > td.daily-note-cell,
+  .daily-form-table tr.sec-notes > td.daily-content-cell,
+  .daily-form-table tr.sec-notes > td.daily-note-cell {
+    height: 17.5pt !important;
+  }
+  .daily-form-table,
+  .daily-approval-table {
+    border: 1.4pt solid #000000 !important;
   }
   .daily-form-table tr.sec-end > td.daily-content-cell,
   .daily-form-table tr.sec-end > td.daily-note-cell {
-    border-bottom: 1.5pt solid #000000 !important;
+    border-bottom: 1.4pt solid #000000 !important;
   }
   .daily-form-table tr {
     break-inside: avoid;
