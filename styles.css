@@ -2672,7 +2672,7 @@ tr.g-row-task td.sticky-col { background: #ffffff; color: #334155; }
   }
 }
 
-/* ===== v5.9.3: Calendar Right-Side Draggable Backlog Panel ===== */
+/* ===== v5.9.4: Calendar Right-Side Draggable Backlog Panel ===== */
 .main.is-cal-wide {
   max-width: 1460px;
 }
@@ -2681,16 +2681,6 @@ tr.g-row-task td.sticky-col { background: #ffffff; color: #334155; }
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   align-items: start;
-}
-@media (min-width: 1024px) {
-  .cal-split-layout.has-backlog {
-    grid-template-columns: minmax(0, 1fr) 292px;
-  }
-  .cal-backlog-panel {
-    position: sticky;
-    top: 72px;
-    max-height: calc(100vh - 96px);
-  }
 }
 .cal-backlog-panel {
   background: var(--surface);
@@ -2701,6 +2691,19 @@ tr.g-row-task td.sticky-col { background: #ffffff; color: #334155; }
   overflow: hidden;
   box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
   max-height: 460px;
+}
+@media (min-width: 1024px) {
+  .cal-split-layout.has-backlog {
+    grid-template-columns: minmax(0, 1fr) 292px;
+  }
+  .cal-backlog-panel {
+    position: sticky;
+    top: 72px;
+    max-height: calc(100vh - 96px);
+  }
+  .cal-backlog-list {
+    padding-bottom: 56px;
+  }
 }
 .cal-backlog-hdr {
   display: flex;
@@ -2765,8 +2768,12 @@ tr.g-row-task td.sticky-col { background: #ffffff; color: #334155; }
   padding: 7px 8px;
   cursor: grab;
   user-select: none;
-  touch-action: none;
+  touch-action: pan-y;
   transition: transform 0.1s ease, box-shadow 0.12s ease, opacity 0.12s ease;
+}
+.cal-backlog-item .cal-chip-grip {
+  touch-action: none;
+  padding: 2px 4px;
 }
 .cal-backlog-item.is-task {
   border-left-color: #2563eb;

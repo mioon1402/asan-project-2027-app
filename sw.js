@@ -1,9 +1,9 @@
-const CACHE_NAME = 'pm2027-pwa-v5.9.3';
+const CACHE_NAME = 'pm2027-pwa-v5.9.4';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './styles.css?v=5.9.3',
-  './app.js?v=5.9.3',
+  './styles.css?v=5.9.4',
+  './app.js?v=5.9.4',
   './manifest.json',
   './favicon.png',
   './icons/icon-192.png',

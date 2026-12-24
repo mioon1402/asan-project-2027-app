@@ -17,7 +17,8 @@ const STORAGE_KEYS = {
   CACHE: 'pm2027_pwa_cache_v52',
   QUEUE: 'pm2027_pwa_queue_v55',
   FAC_URL: 'pm2027_fac_url_v58',
-  DAILY: 'pm2027_daily_report_v59'
+  DAILY: 'pm2027_daily_report_v59',
+  CAL_BACKLOG: 'pm2027_cal_backlog_open_v594'
 };
 
 const DEFAULT_FACILITY_APP_URL = 'https://mioon1402.github.io/asan-facility-app/';
@@ -87,6 +88,16 @@ const STATE = {
   calLinkSourceUid: '',     // selected predecessor UID in calLinkMode
   calScrollTop: null,
   calNeedsAutoScroll: true,
+  calBacklogOpen: (function () {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEYS.CAL_BACKLOG);
+      if (saved === '1') return true;
+      if (saved === '0') return false;
+    } catch (e) {}
+    return typeof window !== 'undefined' && window.innerWidth >= 1024;
+  })(),
+  calBacklogFilter: 'untimed', // 'untimed' | 'nodate' | 'misc' | 'task' | 'open'
+  calBacklogSearch: '',
   ganttScale: 'day',        // 'day' | 'week' | 'month'
   ganttFilter: 'all',       // 'all' | 'open' | 'active'
   ganttStart: null,
@@ -2306,7 +2317,8 @@ function renderCalendar() {
         '<button type="button" class="cal-src-chip ' + (STATE.calSources.gcal ? 'on-gcal' : '') + '" onclick="toggleCalSource(\'gcal\')"><span class="cal-hide-mobile">📅 구글캘린더</span><span class="cal-only-mobile">📅 구글</span></button>' +
         '<button type="button" class="cal-src-chip ' + (STATE.calHideDone ? 'on-filter' : '') + '" onclick="STATE.calHideDone=!STATE.calHideDone;render(true)">' + (STATE.calHideDone ? '✓ 미완료만' : '완료포함') + '</button>' +
         '<button type="button" class="cal-src-chip ' + (STATE.calBacklogOpen ? 'on-misc' : '') + '" onclick="toggleCalBacklog()" title="미완료·시간 미지정 잡무/작업을 오른쪽에 띄워 캘린더로 드래그 배정합니다">' +
-          '📌 대기 ' + getCalBacklogItems('untimed').length +
+          '<span class="cal-hide-mobile">📌 대기·미배정 ' + getCalBacklogItems('untimed').length + '</span>' +
+          '<span class="cal-only-mobile">📌 대기 ' + getCalBacklogItems('untimed').length + '</span>' +
         '</button>' +
         mobileTimeQuickChips +
       '</div>' +
@@ -2416,14 +2428,14 @@ function buildCalBacklogListHtml() {
     const timeTag = !it.startDate
       ? '<span class="cal-bl-tag danger">날짜미지정</span>'
       : (!it.isTimed ? '<span class="cal-bl-tag warn">시간미지정</span>' : '<span class="cal-bl-tag">' + esc(it.startTime) + '</span>');
-    return '<div class="cal-backlog-item ' + (isTask ? 'is-task' : '') + '" data-cal-chip-uid="' + esc(it.uid) + '" data-cal-on-date="' + esc(it.startDate || '') + '" data-cal-backlog="1" title="캘린더로 드래그해 날짜·시간 배정 / 클릭하여 수정">' +
+    return '<div class="cal-backlog-item ' + (isTask ? 'is-task' : '') + '" draggable="false" data-cal-chip-uid="' + esc(it.uid) + '" data-cal-on-date="' + esc(it.startDate || '') + '" data-cal-backlog="1" title="캘린더로 드래그해 날짜·시간 배정 / 클릭하여 수정">' +
       '<div class="cal-bl-top">' +
         '<div class="cal-bl-badges">' +
           '<span class="cal-bl-tag">' + esc(it.icon + ' ' + it.category) + '</span>' +
           timeTag +
           (it.status === '지연' || it.status === '부품대기' ? '<span class="cal-bl-tag danger">' + esc(it.status) + '</span>' : '') +
         '</div>' +
-        '<span class="cal-chip-grip" style="opacity:0.55;font-size:12px;">⠿</span>' +
+        '<span class="cal-chip-grip" style="opacity:0.65;font-size:12px;" title="잡고 드래그">⠿</span>' +
       '</div>' +
       '<div class="cal-bl-title">' + esc(it.shortTitle) + '</div>' +
       '<div class="cal-bl-meta">' +
@@ -2441,6 +2453,9 @@ function updateCalBacklogListOnly() {
 
 function toggleCalBacklog() {
   STATE.calBacklogOpen = !STATE.calBacklogOpen;
+  try {
+    localStorage.setItem(STORAGE_KEYS.CAL_BACKLOG, STATE.calBacklogOpen ? '1' : '0');
+  } catch (e) {}
   render(true);
 }
 
@@ -2459,7 +2474,7 @@ function renderCalBacklogPanel() {
 
   return '<aside class="cal-backlog-panel" id="calBacklogPanel">' +
     '<div class="cal-backlog-hdr">' +
-      '<div class="cal-backlog-title">📌 대기·미완료 <span class="sec-sub tabular">(' + cntOpen + ')</span></div>' +
+      '<div class="cal-backlog-title">📌 대기·미배정 <span class="sec-sub tabular">(' + cntUntimed + ' / 전체 ' + cntOpen + ')</span></div>' +
       '<div style="display:flex;gap:4px;">' +
         '<button type="button" class="btn btn-xs btn-soft" onclick="openMiscModal()">+ 잡무</button>' +
         '<button type="button" class="btn btn-xs" onclick="toggleCalBacklog()" title="패널 닫기">✕</button>' +
@@ -2478,7 +2493,7 @@ function renderCalBacklogPanel() {
     '<div class="cal-backlog-list" id="calBacklogListBody">' +
       buildCalBacklogListHtml() +
     '</div>' +
-    '<div class="cal-backlog-hint">🖱️ 끌어다 월간 날짜·일간 10분 칸에 놓으면 자동 배정!</div>' +
+    '<div class="cal-backlog-hint">🖱️ 끌어다 월·주·일 캘린더 칸에 놓으면 날짜·시간 자동 배정!</div>' +
   '</aside>';
 }
 
@@ -3741,6 +3756,8 @@ function isInsideOverlayOrPanel(target) {
           deltaDays: delta
         });
         persistScheduleChange(payload);
+      } else if (st.targetMode === 'month' && st.targetDate && st.targetDate === st.originDate && String(st.uid || '').indexOf('bl:') === 0 && !st.item.isTimed) {
+        showToast('⏰ 이미 ' + shortMD(st.targetDate) + '에 배치된 일정입니다. 시간 배정은 [주간]·[일간] 시간 칸에 놓아주세요.', '');
       } else if (st.targetMode === 'allday' && st.targetDate) {
         if (st.targetDate !== st.originDate || st.item.isTimed) {
           const delta = st.originDate ? diffDays(st.targetDate, st.originDate) : 0;
